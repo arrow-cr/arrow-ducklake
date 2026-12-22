@@ -1,0 +1,30 @@
+name: arrow-ducklake
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  Pure-Crystal Arrow-native DuckLake lakehouse table format and catalog engine
+  (7 normalized relational metadata tables, pluggable Memory & ObjectStore
+  transactional metadata stores, Parquet data & positional delete files,
+  column-ID-preserving schema evolution, snapshot time-travel, file-level
+  min/max statistics pruning, and Arrow::BatchStream scanning) under
+  `Arrow::DuckLake`.
+
+dependencies:
+  arrow-array:
+    github: arrow-cr/arrow-array
+    branch: main
+  arrow-select:
+    github: arrow-cr/arrow-select
+    branch: main
+  arrow-parquet:
+    github: arrow-cr/arrow-parquet
+    branch: main
+  object-store:
+    github: object-store-cr/object-store
+    branch: main
+
+crystal: '>= 1.22.0'
+license: MIT

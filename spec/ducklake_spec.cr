@@ -1,0 +1,713 @@
+require "./spec_helper"
+require "file_utils"
+
+describe Arrow::DuckLake do
+  describe Arrow::DuckLake::Types do
+    it "roundtrips all supported Arrow DataTypes to DuckLake SQL type strings" do
+      cases = [
+        {Arrow::DataType.boolean, "BOOLEAN"},
+        {Arrow::DataType.int8, "TINYINT"},
+        {Arrow::DataType.int16, "SMALLINT"},
+        {Arrow::DataType.int32, "INTEGER"},
+        {Arrow::DataType.int64, "BIGINT"},
+        {Arrow::DataType.uint8, "UTINYINT"},
+        {Arrow::DataType.uint16, "USMALLINT"},
+        {Arrow::DataType.uint32, "UINTEGER"},
+        {Arrow::DataType.uint64, "UBIGINT"},
+        {Arrow::DataType.float32, "FLOAT"},
+        {Arrow::DataType.float64, "DOUBLE"},
+        {Arrow::DataType.utf8_view, "VARCHAR"},
+        {Arrow::DataType.binary_view, "BLOB"},
+        {Arrow::DataType.date32, "DATE"},
+        {Arrow::DataType.timestamp(Arrow::TimeUnit::Second, nil), "TIMESTAMP_S"},
+        {Arrow::DataType.timestamp(Arrow::TimeUnit::Millisecond, nil), "TIMESTAMP_MS"},
+        {Arrow::DataType.timestamp(Arrow::TimeUnit::Microsecond, nil), "TIMESTAMP_US"},
+        {Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, nil), "TIMESTAMP_NS"},
+        {Arrow::DataType.timestamp(Arrow::TimeUnit::Second, "UTC"), "TIMESTAMPTZ_S"},
+        {Arrow::DataType.timestamp(Arrow::TimeUnit::Millisecond, "UTC"), "TIMESTAMPTZ_MS"},
+        {Arrow::DataType.timestamp(Arrow::TimeUnit::Microsecond, "UTC"), "TIMESTAMPTZ_US"},
+        {Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, "UTC"), "TIMESTAMPTZ_NS"},
+      ]
+
+      cases.each do |(dt, sql_name)|
+        Arrow::DuckLake::Types.from_arrow_type(dt).should eq(sql_name)
+        Arrow::DuckLake::Types.to_arrow_type(sql_name).should eq(dt)
+      end
+
+      # Aliases
+      Arrow::DuckLake::Types.to_arrow_type("bool").should eq(Arrow::DataType.boolean)
+      Arrow::DuckLake::Types.to_arrow_type("int").should eq(Arrow::DataType.int32)
+      Arrow::DuckLake::Types.to_arrow_type("long").should eq(Arrow::DataType.int64)
+      Arrow::DuckLake::Types.to_arrow_type("string").should eq(Arrow::DataType.utf8_view)
+      Arrow::DuckLake::Types.to_arrow_type("bytea").should eq(Arrow::DataType.binary_view)
+      Arrow::DuckLake::Types.to_arrow_type("timestamp").should eq(Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, nil))
+      Arrow::DuckLake::Types.to_arrow_type("timestamptz").should eq(Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond, "UTC"))
+
+      expect_raises(Arrow::UnsupportedError) do
+        Arrow::DuckLake::Types.to_arrow_type("GEOMETRY")
+      end
+      expect_raises(Arrow::UnsupportedError) do
+        Arrow::DuckLake::Types.from_arrow_type(Arrow::DataType.null)
+      end
+    end
+
+    it "synthesizes all-null typed arrays and batches without leaking memory" do
+      with_checked_pool do |pool|
+        schema = Arrow::Schema.new([
+          Arrow::Field.new("b", Arrow::DataType.boolean, nullable: true),
+          Arrow::Field.new("i8", Arrow::DataType.int8, nullable: true),
+          Arrow::Field.new("i16", Arrow::DataType.int16, nullable: true),
+          Arrow::Field.new("i32", Arrow::DataType.int32, nullable: true),
+          Arrow::Field.new("i64", Arrow::DataType.int64, nullable: true),
+          Arrow::Field.new("u8", Arrow::DataType.uint8, nullable: true),
+          Arrow::Field.new("u16", Arrow::DataType.uint16, nullable: true),
+          Arrow::Field.new("u32", Arrow::DataType.uint32, nullable: true),
+          Arrow::Field.new("u64", Arrow::DataType.uint64, nullable: true),
+          Arrow::Field.new("f32", Arrow::DataType.float32, nullable: true),
+          Arrow::Field.new("f64", Arrow::DataType.float64, nullable: true),
+          Arrow::Field.new("s", Arrow::DataType.utf8_view, nullable: true),
+          Arrow::Field.new("bin", Arrow::DataType.binary_view, nullable: true),
+        ])
+        batch = Arrow::DuckLake::Types.null_batch(schema, 4, pool)
+        begin
+          batch.row_count.should eq(4)
+          batch.column_count.should eq(schema.size)
+          batch.columns.each do |col|
+            col.length.should eq(4)
+            col.null_count.should eq(4)
+          end
+        ensure
+          batch.release
+        end
+      end
+    end
+  end
+
+  describe "MetadataStore & Persistence" do
+    it "rolls back MemoryMetadataStore and ObjectStoreMetadataStore atomically on exception" do
+      mem = Arrow::DuckLake::MemoryMetadataStore.new
+      expect_raises(Exception, "boom") do
+        mem.transact do |state|
+          state.schemas << Arrow::DuckLake::SchemaRecord.new(1_i64, "u1", 1_i64, "tmp", "tmp/")
+          raise "boom"
+        end
+      end
+      mem.read_state(&.schemas.empty?).should be_true
+
+      obj_store = ObjectStore::MemoryObjectStore.new
+      meta_store = Arrow::DuckLake::ObjectStoreMetadataStore.new(obj_store, "meta.json")
+      expect_raises(Exception, "fail") do
+        meta_store.transact do |state|
+          state.schemas << Arrow::DuckLake::SchemaRecord.new(1_i64, "u1", 1_i64, "tmp", "tmp/")
+          raise "fail"
+        end
+      end
+      meta_store.read_state(&.schemas.empty?).should be_true
+      meta_store.reload
+      meta_store.read_state(&.schemas.empty?).should be_true
+    end
+
+    it "persists and reloads across LocalObjectStore restarts" do
+      with_checked_pool do |pool|
+        dir = File.tempname("arrow_ducklake_local")
+        FileUtils.mkdir_p(dir)
+        begin
+          local = ObjectStore::LocalObjectStore.new(dir)
+          cat = Arrow::DuckLake::Catalog.open(local, "lake")
+          cat.create_schema("prod")
+          schema = Arrow::Schema.new([
+            Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+            Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: true),
+          ])
+          cat.create_table("prod", "users", schema)
+
+          batch = Arrow::RecordBatch.new(schema, [
+            Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+            Arrow::Utf8ViewArray.from_nullable(["alice", "bob"], pool: pool),
+          ] of Arrow::ColumnArray)
+          begin
+            snap = cat.append_batches("prod", "users", [batch], pool)
+            reopened = Arrow::DuckLake::Catalog.open(ObjectStore::LocalObjectStore.new(dir), "lake")
+            reopened.current_snapshot_id.should eq(snap)
+
+            out = reopened.table("prod", "users").read_batches(pool: pool)
+            begin
+              ids = out.flat_map { |b| b["id"].as(Arrow::Int64Array).to_a.compact }
+              names = out.flat_map { |b| b["name"].as(Arrow::Utf8ViewArray).to_a }
+              ids.should eq([1_i64, 2_i64])
+              names.should eq(["alice", "bob"])
+            ensure
+              out.each(&.release)
+            end
+          ensure
+            batch.release
+          end
+        ensure
+          FileUtils.rm_rf(dir)
+        end
+      end
+    end
+  end
+
+  describe "Schema & Table CRUD" do
+    it "supports create/list/drop schemas and tables with conflict/not-found checks and time-travel" do
+      with_checked_pool do |pool|
+        store = ObjectStore::MemoryObjectStore.new
+        catalog = Arrow::DuckLake::Catalog.new(store, "crud")
+
+        catalog.create_schema("s1")
+        catalog.schema_names.should eq(["s1"])
+        catalog.schema?("s1").should_not be_nil
+        catalog.schema?("missing").should be_nil
+
+        expect_raises(Arrow::DuckLake::AlreadyExistsError) do
+          catalog.create_schema("s1")
+        end
+
+        schema = Arrow::Schema.new([Arrow::Field.new("id", Arrow::DataType.int64, nullable: false)])
+        catalog.create_table("s1", "t1", schema)
+        catalog.table_names("s1").should eq(["t1"])
+
+        expect_raises(Arrow::DuckLake::AlreadyExistsError) do
+          catalog.create_table("s1", "t1", schema)
+        end
+
+        # Cannot drop non-empty schema without cascade
+        expect_raises(Arrow::DuckLake::ConflictError) do
+          catalog.drop_schema("s1")
+        end
+
+        b = Arrow::RecordBatch.new(schema, [Arrow::Int64Array.from_values([42_i64], pool: pool)] of Arrow::ColumnArray)
+        snap_with_data = begin
+          catalog.append_batches("s1", "t1", [b], pool)
+        ensure
+          b.release
+        end
+
+        # Drop table hides it from latest, but historical snapshot still reads it
+        catalog.drop_table("s1", "t1")
+        catalog.table?("s1", "t1").should be_nil
+        expect_raises(Arrow::DuckLake::NotFoundError) do
+          catalog.table("s1", "t1")
+        end
+
+        hist_batches = catalog.table_at_snapshot("s1", "t1", snap_with_data).read_batches(pool: pool)
+        begin
+          hist_batches.flat_map { |x| x["id"].as(Arrow::Int64Array).to_a.compact }.should eq([42_i64])
+        ensure
+          hist_batches.each(&.release)
+        end
+
+        # Now empty schema can be dropped cleanly; cascade drop also works on populated schema
+        catalog.drop_schema("s1")
+        catalog.schema_names.should be_empty
+
+        catalog.create_schema("s2")
+        catalog.create_table("s2", "t2", schema)
+        catalog.drop_schema("s2", cascade: true)
+        catalog.schema_names.should be_empty
+        catalog.table?("s2", "t2").should be_nil
+
+        expect_raises(Arrow::DuckLake::NotFoundError) do
+          catalog.drop_schema("no_such_schema")
+        end
+      end
+    end
+  end
+
+  describe "DuckLake Catalog Lifecycle, Evolution, Pruning & Time-Travel" do
+    it "supports relational metadata tables, ObjectStore JSON checkpoints, multi-snapshot time-travel, schema evolution (add + rename + drop), stats pruning, delete_files, expire_snapshots, and Arrow metadata reads" do
+      with_checked_pool do |pool|
+        store = ObjectStore::MemoryObjectStore.new
+        catalog = Arrow::DuckLake::Catalog.open(store, "dl_warehouse")
+
+        catalog.create_schema("analytics")
+        base_schema = Arrow::Schema.new([
+          Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
+        ])
+        catalog.create_table("analytics", "sales", base_schema)
+
+        b1 = Arrow::RecordBatch.new(base_schema, [
+          Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+          Arrow::Utf8ViewArray.from_values(["us", "us"], pool: pool),
+          Arrow::Float64Array.from_values([10.0, 25.0], pool: pool),
+        ] of Arrow::ColumnArray)
+
+        b2 = Arrow::RecordBatch.new(base_schema, [
+          Arrow::Int64Array.from_values([3_i64, 4_i64], pool: pool),
+          Arrow::Utf8ViewArray.from_values(["eu", "eu"], pool: pool),
+          Arrow::Float64Array.from_values([200.0, 350.0], pool: pool),
+        ] of Arrow::ColumnArray)
+
+        evolved_schema = Arrow::Schema.new([
+          Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("region", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("revenue", Arrow::DataType.float64, nullable: false),
+          Arrow::Field.new("tier", Arrow::DataType.utf8_view, nullable: true),
+        ])
+
+        b3 = Arrow::RecordBatch.new(evolved_schema, [
+          Arrow::Int64Array.from_values([5_i64, 6_i64], pool: pool),
+          Arrow::Utf8ViewArray.from_values(["ap", "ap"], pool: pool),
+          Arrow::Float64Array.from_values([600.0, 800.0], pool: pool),
+          Arrow::Utf8ViewArray.from_nullable(["gold", nil], pool: pool),
+        ] of Arrow::ColumnArray)
+
+        begin
+          snap_b1 = catalog.append_batches("analytics", "sales", [b1], pool)
+          snap_b2 = catalog.append_batches("analytics", "sales", [b2], pool)
+
+          # Verify JSON checkpoint persistence by reopening a brand new Catalog instance
+          reopened = Arrow::DuckLake::Catalog.open(store, "dl_warehouse")
+          reopened.current_snapshot_id.should eq(snap_b2)
+          reopened.active_data_files("analytics", "sales").size.should eq(2)
+
+          # Schema evolution: add_column + rename_column (preserving permanent column_id)
+          reopened.add_column("analytics", "sales", "tier", Arrow::DataType.utf8_view, nullable: true)
+          reopened.rename_column("analytics", "sales", "amount", "revenue")
+          snap_b3 = reopened.append_batches("analytics", "sales", [b3], pool)
+
+          # Verify file-level min/max statistics pruning on renamed column `revenue`
+          sales_tbl = reopened.table("analytics", "sales")
+          plan_high = sales_tbl.scan_plan(predicates: [Arrow::Parquet::RowGroupPredicate.gt("revenue", 500.0)])
+          plan_high.active_files.size.should eq(1)
+          plan_high.pruned_files.should eq(2)
+
+          plan_low = sales_tbl.scan_plan(predicates: [Arrow::Parquet::RowGroupPredicate.lte("revenue", 50.0)])
+          plan_low.active_files.size.should eq(1)
+          plan_low.pruned_files.should eq(2)
+
+          # Predicate on newly added column `tier` prunes older files where `tier` is implicitly NULL
+          plan_tier = sales_tbl.scan_plan(predicates: [Arrow::Parquet::RowGroupPredicate.eq("tier", "gold")])
+          plan_tier.active_files.size.should eq(1)
+          plan_tier.pruned_files.should eq(2)
+
+          # Read all rows across evolved schema (old files had `amount` and no `tier`, new file has `revenue` + `tier`)
+          all_res = sales_tbl.read_batches(pool: pool)
+          begin
+            ids = all_res.flat_map { |b| b["id"].as(Arrow::Int64Array).to_a.compact }
+            revs = all_res.flat_map { |b| b["revenue"].as(Arrow::Float64Array).to_a.compact }
+            tiers = all_res.flat_map { |b| b["tier"].as(Arrow::Utf8ViewArray).to_a }
+            ids.should eq([1_i64, 2_i64, 3_i64, 4_i64, 5_i64, 6_i64])
+            revs.should eq([10.0, 25.0, 200.0, 350.0, 600.0, 800.0])
+            tiers.should eq([nil, nil, nil, nil, "gold", nil])
+          ensure
+            all_res.each(&.release)
+          end
+
+          # Project ONLY the newly added `tier` column across all 3 files (synthesizes null batches for older files)
+          tier_only = sales_tbl.read_batches(projection: [3], pool: pool)
+          begin
+            tier_vals = tier_only.flat_map { |b| b["tier"].as(Arrow::Utf8ViewArray).to_a }
+            tier_vals.should eq([nil, nil, nil, nil, "gold", nil])
+          ensure
+            tier_only.each(&.release)
+          end
+
+          # Streaming read with limit
+          stream = sales_tbl.open_stream(projection: [0, 2], limit: 3_i64, pool: pool)
+          streamed_ids = [] of Int64
+          streamed_revs = [] of Float64
+          stream.with_batches do |cursor|
+            cursor.each do |lease|
+              streamed_ids.concat(lease["id"].as(Arrow::Int64Array).to_a.compact)
+              streamed_revs.concat(lease["revenue"].as(Arrow::Float64Array).to_a.compact)
+            end
+          end
+          streamed_ids.should eq([1_i64, 2_i64, 3_i64])
+          streamed_revs.should eq([10.0, 25.0, 200.0])
+
+          # Time-travel to snap_b1 (schema still had `amount`, only 2 rows)
+          tt_tbl = reopened.table_at_snapshot("analytics", "sales", snap_b1)
+          tt_tbl.schema.fields.map(&.name).should eq(["id", "region", "amount"])
+          tt_res = tt_tbl.read_batches(pool: pool)
+          begin
+            tt_ids = tt_res.flat_map { |b| b["id"].as(Arrow::Int64Array).to_a.compact }
+            tt_amts = tt_res.flat_map { |b| b["amount"].as(Arrow::Float64Array).to_a.compact }
+            tt_ids.should eq([1_i64, 2_i64])
+            tt_amts.should eq([10.0, 25.0])
+          ensure
+            tt_res.each(&.release)
+          end
+
+          # Mutating a pinned time-travel table must fail
+          expect_raises(Arrow::DuckLake::DuckLakeError) do
+            tt_tbl.append_batches([b1], pool)
+          end
+
+          # Schema evolution: drop_column hides `region` from latest while keeping snap_b3 intact
+          reopened.drop_column("analytics", "sales", "region")
+          reopened.table("analytics", "sales").schema.fields.map(&.name).should eq(["id", "revenue", "tier"])
+          reopened.table_at_snapshot("analytics", "sales", snap_b3).schema.fields.map(&.name).should eq(["id", "region", "revenue", "tier"])
+
+          dropped_res = reopened.table("analytics", "sales").read_batches(pool: pool)
+          begin
+            dropped_res.flat_map { |b| b["id"].as(Arrow::Int64Array).to_a.compact }.should eq([1_i64, 2_i64, 3_i64, 4_i64, 5_i64, 6_i64])
+          ensure
+            dropped_res.each(&.release)
+          end
+
+          # Inspect all 7 normalized metadata tables as Arrow RecordBatches
+          snap_batch = reopened.read_metadata_table("ducklake_snapshot", pool).not_nil!
+          begin
+            snap_batch.row_count.should eq(reopened.snapshots.size)
+          ensure
+            snap_batch.release
+          end
+
+          stats_batch = reopened.read_metadata_table("ducklake_file_column_stats", pool).not_nil!
+          begin
+            stats_batch.row_count.should eq(10) # 3 + 3 + 4
+            stats_batch["value_count"].as(Arrow::Int64Array).to_a.compact.sum.should eq(20_i64)
+          ensure
+            stats_batch.release
+          end
+
+          # delete_files preserves historical snapshot while hiding from latest, then expire_snapshots purges orphan
+          files_before = reopened.active_data_files("analytics", "sales")
+          first_file = files_before.first
+          snap_del = reopened.delete_files("analytics", "sales", [first_file.data_file_id])
+          reopened.active_data_files("analytics", "sales").size.should eq(2)
+          reopened.active_data_files("analytics", "sales", snapshot_id: snap_b3).size.should eq(3)
+
+          # Add a delete-file metadata record and verify metadata table visibility
+          reopened.add_delete_file("analytics", "sales", files_before[1].data_file_id, "dl_warehouse/del_1.parquet", 1_i64, 128_i64)
+          del_batch = reopened.read_metadata_table("ducklake_delete_file", pool).not_nil!
+          begin
+            del_batch["delete_count"].as(Arrow::Int64Array).raw_value(0).should eq(1_i64)
+          ensure
+            del_batch.release
+          end
+
+          store.exists?(first_file.path).should be_true
+          expired = reopened.expire_snapshots(snap_del + 1_i64, delete_orphan_files: true)
+          expired.should be > 0
+          store.exists?(first_file.path).should be_false
+
+          # Still-active older file (b2, originally written with `amount`) remains readable after expire_snapshots!
+          remaining = reopened.table("analytics", "sales").read_batches(pool: pool)
+          begin
+            remaining.flat_map { |b| b["id"].as(Arrow::Int64Array).to_a.compact }.should eq([3_i64, 4_i64, 5_i64, 6_i64])
+            remaining.flat_map { |b| b["revenue"].as(Arrow::Float64Array).to_a.compact }.should eq([200.0, 350.0, 600.0, 800.0])
+          ensure
+            remaining.each(&.release)
+          end
+        ensure
+          b1.release
+          b2.release
+          b3.release
+        end
+      end
+    end
+
+    it "supports atomic transaction rollback, TableStatistics, AND/OR/IN/string pruning, and all 7 metadata tables" do
+      with_checked_pool do |pool|
+        store = ObjectStore::MemoryObjectStore.new
+        catalog = Arrow::DuckLake::Catalog.new(store, "mem_dl")
+        catalog.create_schema("app")
+
+        schema = Arrow::Schema.new([
+          Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("tag", Arrow::DataType.utf8_view, nullable: true),
+        ])
+        catalog.create_table("app", "items", schema)
+
+        # Atomic rollback: duplicate column name leaves snapshot_id unchanged
+        snap_before = catalog.current_snapshot_id
+        expect_raises(Arrow::SchemaError) do
+          catalog.add_column("app", "items", "id", Arrow::DataType.int64)
+        end
+        catalog.current_snapshot_id.should eq(snap_before)
+
+        b1 = Arrow::RecordBatch.new(schema, [
+          Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+          Arrow::Utf8ViewArray.from_nullable(["alpha", "beta"], pool: pool),
+        ] of Arrow::ColumnArray)
+
+        b2 = Arrow::RecordBatch.new(schema, [
+          Arrow::Int64Array.from_values([10_i64, 20_i64], pool: pool),
+          Arrow::Utf8ViewArray.from_nullable(["omega", nil], pool: pool),
+        ] of Arrow::ColumnArray)
+
+        begin
+          catalog.append_batches("app", "items", [b1], pool)
+          catalog.append_batches("app", "items", [b2], pool)
+
+          tbl = catalog.table("app", "items")
+          stats = tbl.statistics
+          stats.row_count.should eq(4_i64)
+          stats.file_count.should eq(2)
+          stats.column("tag").not_nil!.null_count.should eq(1_i64)
+          stats.column("id").not_nil!.min_value.should eq("1")
+          stats.column("id").not_nil!.max_value.should eq("20")
+
+          # Numeric range pruning (id > 5)
+          p1 = tbl.scan_plan(predicates: [Arrow::Parquet::RowGroupPredicate.gt("id", 5_i64)])
+          p1.active_files.size.should eq(1)
+          p1.pruned_files.should eq(1)
+
+          # String bound pruning (tag = 'alpha')
+          p2 = tbl.scan_plan(predicates: [Arrow::Parquet::RowGroupPredicate.eq("tag", "alpha")])
+          p2.active_files.size.should eq(1)
+          p2.pruned_files.should eq(1)
+
+          # AND pruning (id >= 1 AND tag = 'omega')
+          p_and = tbl.scan_plan(predicates: [
+            Arrow::Parquet::RowGroupPredicate.and(
+              Arrow::Parquet::RowGroupPredicate.gte("id", 1_i64),
+              Arrow::Parquet::RowGroupPredicate.eq("tag", "omega"),
+            ),
+          ])
+          p_and.active_files.size.should eq(1)
+          p_and.pruned_files.should eq(1)
+
+          # OR pruning (id = 1 OR id = 2) -> prunes b2
+          p_or = tbl.scan_plan(predicates: [
+            Arrow::Parquet::RowGroupPredicate.or(
+              Arrow::Parquet::RowGroupPredicate.eq("id", 1_i64),
+              Arrow::Parquet::RowGroupPredicate.eq("id", 2_i64),
+            ),
+          ])
+          p_or.active_files.size.should eq(1)
+          p_or.pruned_files.should eq(1)
+
+          # IN-list pruning (id IN [10, 15]) -> prunes b1
+          p_in = tbl.scan_plan(predicates: [
+            Arrow::Parquet::RowGroupPredicate.in_list("id", [10_i64, 15_i64] of Arrow::Parquet::PredicateValue),
+          ])
+          p_in.active_files.size.should eq(1)
+          p_in.pruned_files.should eq(1)
+
+          # Verify all 7 metadata tables can be queried via MetadataTables
+          Arrow::DuckLake::MetadataTables::TABLE_NAMES.each do |mname|
+            catalog.metadata_table_schema(mname).size.should be > 0
+            if mb = catalog.read_metadata_table(mname, pool)
+              mb.row_count.should be > 0
+              mb.release
+            end
+          end
+        ensure
+          b1.release
+          b2.release
+        end
+      end
+    end
+
+    it "supports overwrite_batches, positional write_delete_file filtering, and Parquet row-group pushdown across renames" do
+      with_checked_pool do |pool|
+        store = ObjectStore::MemoryObjectStore.new
+        catalog = Arrow::DuckLake::Catalog.new(store, "ops")
+        catalog.create_schema("main")
+
+        schema = Arrow::Schema.new([
+          Arrow::Field.new("k", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("v", Arrow::DataType.utf8_view, nullable: false),
+        ])
+        catalog.create_table("main", "kv", schema)
+
+        # Write 2 separate row groups (row_group_size = 2) into one file
+        b_rg0 = Arrow::RecordBatch.new(schema, [
+          Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+          Arrow::Utf8ViewArray.from_values(["a", "b"], pool: pool),
+        ] of Arrow::ColumnArray)
+
+        b_rg1 = Arrow::RecordBatch.new(schema, [
+          Arrow::Int64Array.from_values([100_i64, 200_i64], pool: pool),
+          Arrow::Utf8ViewArray.from_values(["c", "d"], pool: pool),
+        ] of Arrow::ColumnArray)
+
+        b_over = Arrow::RecordBatch.new(schema, [
+          Arrow::Int64Array.from_values([999_i64], pool: pool),
+          Arrow::Utf8ViewArray.from_values(["replaced"], pool: pool),
+        ] of Arrow::ColumnArray)
+
+        begin
+          opts = Arrow::Parquet::WriterOptions.new(row_group_size: 2)
+          snap1 = catalog.append_batches("main", "kv", [b_rg0, b_rg1], pool, opts)
+          df_id = catalog.active_data_files("main", "kv").first.data_file_id
+
+          # Rename column `k` -> `key_id` and push a predicate that prunes row group 0 inside Parquet!
+          catalog.rename_column("main", "kv", "k", "key_id")
+          metrics = Arrow::Parquet::ReadMetrics.new
+          pushed = catalog.table("main", "kv").read_batches(
+            predicates: [Arrow::Parquet::RowGroupPredicate.gte("key_id", 100_i64)],
+            pool: pool,
+            metrics: metrics,
+          )
+          begin
+            metrics.row_groups_pruned.should eq(1)
+            metrics.row_groups_read.should eq(1)
+            pushed.flat_map { |b| b["key_id"].as(Arrow::Int64Array).to_a.compact }.should eq([100_i64, 200_i64])
+          ensure
+            pushed.each(&.release)
+          end
+
+          # Write a real Parquet positional delete file removing row 1 (k=2) and row 2 (k=100)
+          snap_del = catalog.write_delete_file("main", "kv", df_id, [1_i64, 2_i64], pool)
+          catalog.active_delete_files("main", "kv").size.should eq(1)
+
+          after_del = catalog.table("main", "kv").read_batches(pool: pool)
+          begin
+            after_del.flat_map { |b| b["key_id"].as(Arrow::Int64Array).to_a.compact }.should eq([1_i64, 200_i64])
+            after_del.flat_map { |b| b["v"].as(Arrow::Utf8ViewArray).to_a.compact }.should eq(["a", "d"])
+          ensure
+            after_del.each(&.release)
+          end
+
+          # Deleting row 0 too removes all rows of row group 0 (full row-group skip)
+          catalog.write_delete_file("main", "kv", df_id, [0_i64], pool)
+          after_full_rg_del = catalog.table("main", "kv").read_batches(pool: pool)
+          begin
+            after_full_rg_del.flat_map { |b| b["key_id"].as(Arrow::Int64Array).to_a.compact }.should eq([200_i64])
+          ensure
+            after_full_rg_del.each(&.release)
+          end
+
+          # Time-travel before positional delete still sees all 4 rows
+          before_del = catalog.table_at_snapshot("main", "kv", snap1).read_batches(pool: pool)
+          begin
+            before_del.flat_map { |b| b["k"].as(Arrow::Int64Array).to_a.compact }.should eq([1_i64, 2_i64, 100_i64, 200_i64])
+          ensure
+            before_del.each(&.release)
+          end
+
+          # Rename back for overwrite_batches
+          catalog.rename_column("main", "kv", "key_id", "k")
+          catalog.overwrite_batches("main", "kv", [b_over], pool)
+          catalog.active_data_files("main", "kv").size.should eq(1)
+          catalog.active_delete_files("main", "kv").should be_empty
+
+          over_res = catalog.table("main", "kv").read_batches(pool: pool)
+          begin
+            over_res.flat_map { |b| b["k"].as(Arrow::Int64Array).to_a.compact }.should eq([999_i64])
+            over_res.flat_map { |b| b["v"].as(Arrow::Utf8ViewArray).to_a.compact }.should eq(["replaced"])
+          ensure
+            over_res.each(&.release)
+          end
+
+          # Historical snapshot `snap_del` still sees the pre-overwrite deleted view
+          snap_del_res = catalog.table_at_snapshot("main", "kv", snap_del).read_batches(pool: pool)
+          begin
+            snap_del_res.flat_map { |b| b["key_id"].as(Arrow::Int64Array).to_a.compact }.should eq([1_i64, 200_i64])
+          ensure
+            snap_del_res.each(&.release)
+          end
+
+          # delete_files by path basename
+          over_file = catalog.active_data_files("main", "kv").first
+          catalog.delete_files("main", "kv", [File.basename(over_file.path)])
+          catalog.active_data_files("main", "kv").should be_empty
+
+          # Overwrite with empty batches clears active files
+          catalog.append_batches("main", "kv", [b_over], pool)
+          catalog.overwrite_batches("main", "kv", [] of Arrow::RecordBatch, pool)
+          catalog.active_data_files("main", "kv").should be_empty
+          catalog.table("main", "kv").read_batches(pool: pool).should be_empty
+        ensure
+          b_rg0.release
+          b_rg1.release
+          b_over.release
+        end
+      end
+    end
+
+    it "collects stats accurately over SelectionVector-filtered batches and handles concurrent fiber appends/reads" do
+      with_checked_pool do |pool|
+        store = ObjectStore::MemoryObjectStore.new
+        catalog = Arrow::DuckLake::Catalog.new(store, "conc")
+        catalog.create_schema("mt")
+
+        schema = Arrow::Schema.new([
+          Arrow::Field.new("id", Arrow::DataType.uint32, nullable: false),
+          Arrow::Field.new("flag", Arrow::DataType.boolean, nullable: true),
+          Arrow::Field.new("score", Arrow::DataType.float64, nullable: true),
+        ])
+        catalog.create_table("mt", "events", schema)
+
+        # StatsCollector with SelectionVector + NaN + Bool + UInt32
+        cols = catalog.table("mt", "events").columns
+        raw_batch = Arrow::RecordBatch.new(schema, [
+          Arrow::UInt32Array.from_values([10_u32, 20_u32, 30_u32], pool: pool),
+          Arrow::BooleanArray.from_nullable([false, true, nil], pool: pool),
+          Arrow::Float64Array.from_nullable([Float64::NAN, 1.5, 9.5], pool: pool),
+        ] of Arrow::ColumnArray)
+        sel = Arrow::SelectionVector.from_indices([1_u32, 2_u32], pool: pool)
+        filtered = Arrow::RecordBatch.new(schema, raw_batch.columns.map(&.retain), 3, sel)
+        begin
+          nrows, stats = Arrow::DuckLake::StatsCollector.collect(1_i64, 1_i64, cols, [filtered])
+          nrows.should eq(2_i64)
+          stats[0].min_value.should eq("20")
+          stats[0].max_value.should eq("30")
+          stats[1].min_value.should eq("true")
+          stats[1].max_value.should eq("true")
+          stats[1].null_count.should eq(1_i64)
+          stats[2].min_value.should eq("1.5")
+          stats[2].max_value.should eq("9.5")
+
+          # Negative signed predicate against unsigned column prunes correctly
+          df = Arrow::DuckLake::DataFileRecord.new(1_i64, 1_i64, 1_i64, 0_i64, "f.parquet", 2_i64, 64_i64)
+          cols_by_name = cols.to_h { |c| {c.column_name, c} }
+          stats_by_id = stats.to_h { |s| {s.column_id, s} }
+          Arrow::DuckLake::FilePruner.can_prune?(df, cols_by_name, stats_by_id, [
+            Arrow::Parquet::RowGroupPredicate.lt("id", -1_i64),
+          ]).should be_true
+          Arrow::DuckLake::FilePruner.can_prune?(df, cols_by_name, stats_by_id, [
+            Arrow::Parquet::RowGroupPredicate.gt("id", -1_i64),
+          ]).should be_false
+        ensure
+          filtered.release
+          raw_batch.release
+        end
+
+        # Concurrent fiber appends and reads under Sync::RWLock
+        done = Channel(Exception?).new(8)
+        4.times do |w|
+          spawn do
+            begin
+              b = Arrow::RecordBatch.new(schema, [
+                Arrow::UInt32Array.from_values([(w * 10 + 1).to_u32, (w * 10 + 2).to_u32], pool: pool),
+                Arrow::BooleanArray.from_nullable([true, false], pool: pool),
+                Arrow::Float64Array.from_nullable([w.to_f64, w.to_f64 + 0.5], pool: pool),
+              ] of Arrow::ColumnArray)
+              begin
+                catalog.append_batches("mt", "events", [b], pool)
+              ensure
+                b.release
+              end
+              done.send(nil)
+            rescue ex
+              done.send(ex)
+            end
+          end
+        end
+
+        4.times do
+          spawn do
+            begin
+              res = catalog.table("mt", "events").read_batches(pool: pool)
+              res.each(&.release)
+              done.send(nil)
+            rescue ex
+              done.send(ex)
+            end
+          end
+        end
+
+        8.times do
+          if ex = done.receive
+            raise ex
+          end
+        end
+
+        final = catalog.table("mt", "events").read_batches(pool: pool)
+        begin
+          final.sum(&.row_count).should eq(8)
+        ensure
+          final.each(&.release)
+        end
+      end
+    end
+  end
+end
