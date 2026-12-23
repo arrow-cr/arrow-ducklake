@@ -2,9 +2,10 @@ module Arrow
   module DuckLake
     # Arrow-native handle to a DuckLake table (at the latest snapshot or pinned to a
     # specific historical snapshot for time-travel queries). Implements
-    # `Arrow::Dataset::WritableTable`.
+    # `Arrow::Dataset::WritableTable` and `Arrow::Dataset::VersionedTable`.
     class Table
       include Arrow::Dataset::WritableTable
+      include Arrow::Dataset::VersionedTable
 
       getter catalog : Catalog
       getter schema_name : String
@@ -25,6 +26,10 @@ module Arrow
         @pinned_snapshot_id || @catalog.current_snapshot_id
       end
 
+      def current_snapshot_id : Int64?
+        effective_snapshot_id
+      end
+
       def columns : Array(ColumnRecord)
         @catalog.columns_for_table(@table_id, effective_snapshot_id)
       end
@@ -43,6 +48,19 @@ module Arrow
 
       def at_snapshot(snapshot_id : Int64) : Table
         @catalog.table_at_snapshot(@schema_name, @table_name, snapshot_id)
+      end
+
+      def as_of(timestamp_ms : Int64) : Table
+        @catalog.table_as_of(@schema_name, @table_name, timestamp_ms)
+      end
+
+      def snapshot_history : Array(Arrow::Dataset::SnapshotInfo)
+        @catalog.snapshot_history_for_table(@table_id)
+      end
+
+      def refresh : self
+        @catalog.reload
+        self
       end
 
       def statistics : TableStatistics
@@ -84,11 +102,18 @@ module Arrow
         projection : Array(Int32)? = nil,
         predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
         limit : Int64? = nil,
+        columns : Array(String)? = nil,
+        metrics : Arrow::Stats::ReadMetrics? = nil,
+        bloom_cache : Arrow::Stats::BloomFilterCache? = nil,
         snapshot_id : Int64? = nil,
       ) : ScanPlan
+        if projection && columns
+          raise ArgumentError.new("Cannot specify both projection and columns")
+        end
+
         snap_id = snapshot_id || effective_snapshot_id
         has_preds = !predicates.empty?
-        pred_col_names = has_preds ? FilePruner.collect_predicate_columns(predicates) : nil
+        pred_col_names = has_preds ? Arrow::Predicate.collect_columns(predicates) : nil
         files, cols, stats_by_file, all_col_versions, dels_by_file = @catalog.snapshot_scan_plan_state(
           @table_id,
           snap_id,
@@ -96,7 +121,16 @@ module Arrow
           pred_col_names: pred_col_names,
         )
         full_schema = Arrow::Schema.new(cols.map(&.to_arrow_field))
+        resolved_proj = if projection
+                          projection
+                        elsif col_names = columns
+                          col_names.map { |name| full_schema.index_of(name) }
+                        else
+                          nil
+                        end
+        norm_preds = has_preds ? Arrow::Predicate.normalize_for_schema(predicates, full_schema) : predicates
 
+        metrics.try(&.record_files_total(files.size))
         kept = if has_preds
                  cols_by_name = Hash(String, ColumnRecord).new(initial_capacity: cols.size)
                  cols.each { |c| cols_by_name[c.column_name] = c }
@@ -105,12 +139,13 @@ module Arrow
                  pruned = 0
                  files.each do |df|
                    file_stats = stats_by_file[df.data_file_id]? || empty_stats
-                   if FilePruner.can_prune?(df, cols_by_name, file_stats, predicates)
+                   if FilePruner.can_prune?(df, cols_by_name, file_stats, norm_preds)
                      pruned += 1
                      next
                    end
                    out_kept << df
                  end
+                 metrics.try(&.record_files_pruned(pruned)) if pruned > 0
                  out_kept
                else
                  pruned = 0
@@ -127,10 +162,12 @@ module Arrow
           active_files: kept,
           pruned_files: pruned,
           delete_files: dels_by_file,
-          projection: projection,
-          predicates: predicates,
+          projection: resolved_proj,
+          predicates: norm_preds,
           limit: limit,
           meta_cache: @catalog.parquet_meta_cache,
+          metrics: metrics,
+          bloom_cache: bloom_cache,
         )
       end
 
@@ -138,12 +175,18 @@ module Arrow
         projection : Array(Int32)? = nil,
         predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
         limit : Int64? = nil,
+        columns : Array(String)? = nil,
+        metrics : Arrow::Stats::ReadMetrics? = nil,
+        bloom_cache : Arrow::Stats::BloomFilterCache? = nil,
         snapshot_id : Int64? = nil,
       ) : ScanPlan
         plan_scan(
           projection: projection,
           predicates: predicates,
           limit: limit,
+          columns: columns,
+          metrics: metrics,
+          bloom_cache: bloom_cache,
           snapshot_id: snapshot_id,
         )
       end
@@ -155,18 +198,26 @@ module Arrow
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         cancellation : Arrow::CancellationToken? = nil,
         parallel : Bool = true,
-        bloom_cache : Arrow::Parquet::BloomFilterCache? = nil,
+        columns : Array(String)? = nil,
         metrics : Arrow::Stats::ReadMetrics? = nil,
+        bloom_cache : Arrow::Stats::BloomFilterCache? = nil,
         snapshot_id : Int64? = nil,
       ) : Arrow::BatchStream
-        plan_scan(projection: projection, predicates: predicates, limit: limit, snapshot_id: snapshot_id)
-          .open_stream(
-            pool: pool,
-            cancellation: cancellation,
-            parallel: parallel,
-            bloom_cache: bloom_cache,
-            metrics: metrics,
-          )
+        plan_scan(
+          projection: projection,
+          predicates: predicates,
+          limit: limit,
+          columns: columns,
+          metrics: metrics,
+          bloom_cache: bloom_cache,
+          snapshot_id: snapshot_id,
+        ).open_stream(
+          pool: pool,
+          cancellation: cancellation,
+          parallel: parallel,
+          metrics: metrics,
+          bloom_cache: bloom_cache,
+        )
       end
 
       def open_stream(
@@ -176,8 +227,9 @@ module Arrow
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         cancellation : Arrow::CancellationToken? = nil,
         parallel : Bool = true,
-        bloom_cache : Arrow::Parquet::BloomFilterCache? = nil,
+        columns : Array(String)? = nil,
         metrics : Arrow::Stats::ReadMetrics? = nil,
+        bloom_cache : Arrow::Stats::BloomFilterCache? = nil,
         snapshot_id : Int64? = nil,
       ) : Arrow::BatchStream
         scan(
@@ -187,8 +239,9 @@ module Arrow
           pool: pool,
           cancellation: cancellation,
           parallel: parallel,
-          bloom_cache: bloom_cache,
+          columns: columns,
           metrics: metrics,
+          bloom_cache: bloom_cache,
           snapshot_id: snapshot_id,
         )
       end
@@ -200,8 +253,9 @@ module Arrow
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         cancellation : Arrow::CancellationToken? = nil,
         parallel : Bool = true,
-        bloom_cache : Arrow::Parquet::BloomFilterCache? = nil,
+        columns : Array(String)? = nil,
         metrics : Arrow::Stats::ReadMetrics? = nil,
+        bloom_cache : Arrow::Stats::BloomFilterCache? = nil,
         snapshot_id : Int64? = nil,
       ) : Array(Arrow::RecordBatch)
         scan(
@@ -211,8 +265,9 @@ module Arrow
           pool: pool,
           cancellation: cancellation,
           parallel: parallel,
-          bloom_cache: bloom_cache,
+          columns: columns,
           metrics: metrics,
+          bloom_cache: bloom_cache,
           snapshot_id: snapshot_id,
         ).collect_batches
       end
@@ -225,6 +280,19 @@ module Arrow
         append_batches(batches, pool: pool, options: options)
       end
 
+      def append_stream(
+        stream : Arrow::BatchStream,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+      ) : Int64
+        begin
+          ensure_writable!
+        rescue ex
+          stream.close
+          raise ex
+        end
+        super
+      end
+
       def append_batches(
         batches : Array(Arrow::RecordBatch),
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -232,6 +300,14 @@ module Arrow
       ) : Int64
         ensure_writable!
         @catalog.append_batches(@schema_name, @table_name, batches, pool, options)
+      end
+
+      def overwrite(
+        batches : Array(Arrow::RecordBatch),
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+        options : Arrow::Parquet::WriterOptions = Arrow::Parquet::WriterOptions.new,
+      ) : Int64
+        overwrite_batches(batches, pool: pool, options: options)
       end
 
       def overwrite_batches(
@@ -295,6 +371,8 @@ module Arrow
     # `rename_column`, `drop_column`), file-level min/max statistics pruning,
     # snapshot expiration, and Arrow metadata table readers.
     class Catalog
+      include Arrow::Dataset::Catalog
+
       getter data_store : ::ObjectStore
       getter data_prefix : String
       getter metadata_store : MetadataStore
@@ -305,7 +383,7 @@ module Arrow
         data_prefix : String = "ducklake",
         @metadata_store : MetadataStore = MemoryMetadataStore.new,
       )
-        @data_prefix = data_prefix.rstrip('/')
+        @data_prefix = Arrow::Dataset::StorePaths.join(data_prefix)
         @parquet_meta_cache = ParquetMetaCache.new
       end
 
@@ -315,8 +393,8 @@ module Arrow
         data_prefix : String = "ducklake",
         metadata_path : String? = nil,
       ) : Catalog
-        clean = data_prefix.rstrip('/')
-        mpath = metadata_path || (clean.empty? ? "ducklake_metadata.json" : "#{clean}/ducklake_metadata.json")
+        clean = Arrow::Dataset::StorePaths.join(data_prefix)
+        mpath = metadata_path || Arrow::Dataset::StorePaths.join(clean, "ducklake_metadata.json")
         meta_store = ObjectStoreMetadataStore.new(store, mpath)
         new(store, clean, meta_store)
       end
@@ -531,6 +609,46 @@ module Arrow
         end
       end
 
+      def table_as_of(
+        schema_name : String,
+        table_name : String,
+        timestamp_ms : Int64,
+      ) : Table
+        @metadata_store.read_state do |state|
+          snap = state.snapshots.reverse_each.find { |s| s.snapshot_time <= timestamp_ms } ||
+                 raise NotFoundError.new("No DuckLake snapshot found at or before timestamp #{timestamp_ms}")
+          sch = find_schema!(state, schema_name, snap.snapshot_id)
+          tbl = find_table!(state, sch.schema_id, table_name, snap.snapshot_id)
+          Table.new(self, schema_name, table_name, tbl.table_id, pinned_snapshot_id: snap.snapshot_id)
+        end
+      end
+
+      # --- Arrow::Dataset::Catalog conformance ---
+
+      def list_namespaces : Array(Array(String))
+        schema_names.map { |name| [name] }
+      end
+
+      def list_tables(namespace : Array(String)) : Array(String)
+        return [] of String if namespace.empty?
+        table_names(namespace_to_schema(namespace))
+      end
+
+      def table_exists?(namespace : Array(String), name : String) : Bool
+        return false if namespace.empty?
+        !table?(namespace_to_schema(namespace), name).nil?
+      end
+
+      def open_table(namespace : Array(String), name : String) : Table
+        raise NotFoundError.new("DuckLake namespace cannot be empty") if namespace.empty?
+        table(namespace_to_schema(namespace), name)
+      end
+
+      def drop_table(namespace : Array(String), name : String) : Int64
+        raise NotFoundError.new("DuckLake namespace cannot be empty") if namespace.empty?
+        drop_table(namespace_to_schema(namespace), name)
+      end
+
       # --- Data & Delete File Operations ---
 
       # Writes `batches` to a new Parquet data file in `@data_store`, computes
@@ -551,14 +669,15 @@ module Arrow
         end
 
         write_schema = batches.first?.try(&.schema) || Arrow::Schema.new(cols.map(&.to_arrow_field))
-        est_rows = batches.sum(&.row_count)
-        init_cap = Math.min(4_194_304, Math.max(65_536, est_rows * Math.max(1, write_schema.size) * 4))
-        parquet_io = IO::Memory.new(init_cap)
-        Arrow::Parquet::Writer.write_batches(batches, write_schema, parquet_io, pool, options)
-        parquet_bytes = parquet_io.to_slice
-
         rel_path = build_data_file_path(sch_rec.path, tbl_rec.path, pre_file_id)
-        @data_store.put(rel_path, parquet_bytes)
+        file_size_bytes = Arrow::Dataset::ParquetIO.write_batches(
+          @data_store,
+          rel_path,
+          write_schema,
+          batches,
+          pool: pool,
+          options: options,
+        )
 
         @metadata_store.transact do |state|
           cur = state.current_snapshot
@@ -580,7 +699,7 @@ module Arrow
             file_order: file_order,
             path: rel_path,
             record_count: row_count,
-            file_size_bytes: parquet_bytes.size.to_i64,
+            file_size_bytes: file_size_bytes,
             row_id_start: row_id_start,
           )
           col_stats.each { |st| state.file_column_stats << st }
@@ -615,15 +734,19 @@ module Arrow
 
         has_rows = batches.any? { |b| b.row_count > 0 }
         rel_path : String? = nil
-        parquet_bytes = Bytes.empty
+        file_size_bytes = 0_i64
 
         if has_rows
           write_schema = batches.first?.try(&.schema) || Arrow::Schema.new(cols.map(&.to_arrow_field))
-          parquet_io = IO::Memory.new(65_536)
-          Arrow::Parquet::Writer.write_batches(batches, write_schema, parquet_io, pool, options)
-          parquet_bytes = parquet_io.to_slice
           path = build_data_file_path(sch_rec.path, tbl_rec.path, pre_file_id)
-          @data_store.put(path, parquet_bytes)
+          file_size_bytes = Arrow::Dataset::ParquetIO.write_batches(
+            @data_store,
+            path,
+            write_schema,
+            batches,
+            pool: pool,
+            options: options,
+          )
           rel_path = path
         end
 
@@ -660,7 +783,7 @@ module Arrow
               file_order: 0_i64,
               path: path,
               record_count: row_count,
-              file_size_bytes: parquet_bytes.size.to_i64,
+              file_size_bytes: file_size_bytes,
               row_id_start: 0_i64,
             )
             col_stats.each { |st| state.file_column_stats << st }
@@ -754,34 +877,23 @@ module Arrow
           {sch, tbl, df, cur.next_file_id}
         end
 
-        sorted_pos = positions.uniq.sort
-        del_schema = Arrow::Schema.new([
-          Arrow::Field.new("file_path", Arrow::DataType.utf8_view, nullable: false),
-          Arrow::Field.new("pos", Arrow::DataType.int64, nullable: false),
-        ])
-        del_batch = Arrow::RecordBatch.new(del_schema, [
-          Arrow::Utf8ViewArray.from_values(Array(String).new(sorted_pos.size, data_file.path), pool: pool),
-          Arrow::Int64Array.from_values(sorted_pos, pool: pool),
-        ] of Arrow::ColumnArray)
-
-        parquet_bytes = begin
-          io = IO::Memory.new(4096)
-          Arrow::Parquet::Writer.write_batches([del_batch], del_schema, io, pool, options)
-          io.to_slice
-        ensure
-          del_batch.release
-        end
-
         rel_path = build_delete_file_path(sch_rec.path, tbl_rec.path, pre_file_id)
-        @data_store.put(rel_path, parquet_bytes)
+        written_bytes, deleted_count = Arrow::Dataset::PositionalDeletes.write_single_file_deletes(
+          @data_store,
+          rel_path,
+          data_file.path,
+          positions,
+          pool: pool,
+          options: options,
+        )
 
         add_delete_file(
           schema_name,
           table_name,
           data_file_id,
           rel_path,
-          sorted_pos.size.to_i64,
-          parquet_bytes.size.to_i64,
+          deleted_count,
+          written_bytes,
         )
       end
 
@@ -1030,6 +1142,30 @@ module Arrow
         MetadataTables.read_batch(@metadata_store, name, pool)
       end
 
+      protected def snapshot_history_for_table(table_id : Int64) : Array(Arrow::Dataset::SnapshotInfo)
+        @metadata_store.read_state do |state|
+          tbl_records = state.tables.select { |t| t.table_id == table_id }
+          return [] of Arrow::Dataset::SnapshotInfo if tbl_records.empty?
+
+          history = Array(Arrow::Dataset::SnapshotInfo).new
+          prev_id : Int64? = nil
+          state.snapshots.each do |snap|
+            sid = snap.snapshot_id
+            next unless tbl_records.any?(&.visible_at?(sid))
+
+            op = infer_table_operation(state, tbl_records, table_id, sid)
+            history << Arrow::Dataset::SnapshotInfo.new(
+              id: sid,
+              timestamp_ms: snap.snapshot_time,
+              parent_id: prev_id,
+              operation: op,
+            )
+            prev_id = sid
+          end
+          history
+        end
+      end
+
       protected def columns_for_table(table_id : Int64, snapshot_id : Int64) : Array(ColumnRecord)
         @metadata_store.read_state { |state| active_columns_for(state, table_id, snapshot_id) }
       end
@@ -1188,16 +1324,39 @@ module Arrow
         state.columns.select { |c| c.table_id == table_id && c.visible_at?(snapshot_id) }.sort_by(&.column_order)
       end
 
+      private def infer_table_operation(
+        state : MetadataState,
+        tbl_records : Array(TableRecord),
+        table_id : Int64,
+        sid : Int64,
+      ) : String?
+        return "create" if tbl_records.any? { |t| t.begin_snapshot == sid }
+
+        added_data = state.data_files.any? { |f| f.table_id == table_id && f.begin_snapshot == sid }
+        ended_data = state.data_files.any? { |f| f.table_id == table_id && f.end_snapshot == sid }
+        added_del = state.delete_files.any? { |f| f.table_id == table_id && f.begin_snapshot == sid }
+        ended_del = state.delete_files.any? { |f| f.table_id == table_id && f.end_snapshot == sid }
+
+        return "overwrite" if added_data && (ended_data || ended_del)
+        return "append" if added_data
+        return "delete" if ended_data || added_del || ended_del
+
+        changed_col = state.columns.any? { |c| c.table_id == table_id && (c.begin_snapshot == sid || c.end_snapshot == sid) }
+        return "schema_evolution" if changed_col
+
+        nil
+      end
+
+      private def namespace_to_schema(namespace : Array(String)) : String
+        namespace.size == 1 ? namespace[0] : namespace.join('.')
+      end
+
       private def build_data_file_path(schema_path : String, table_path : String, file_id : Int64) : String
-        fname = "ducklake-#{file_id}-#{UUID.random}.parquet"
-        parts = [@data_prefix, schema_path.strip('/'), table_path.strip('/'), fname].reject(&.empty?)
-        parts.join('/')
+        Arrow::Dataset::StorePaths.join(@data_prefix, schema_path, table_path, "ducklake-#{file_id}-#{UUID.random}.parquet")
       end
 
       private def build_delete_file_path(schema_path : String, table_path : String, file_id : Int64) : String
-        fname = "ducklake-delete-#{file_id}-#{UUID.random}.parquet"
-        parts = [@data_prefix, schema_path.strip('/'), table_path.strip('/'), fname].reject(&.empty?)
-        parts.join('/')
+        Arrow::Dataset::StorePaths.join(@data_prefix, schema_path, table_path, "ducklake-delete-#{file_id}-#{UUID.random}.parquet")
       end
     end
   end

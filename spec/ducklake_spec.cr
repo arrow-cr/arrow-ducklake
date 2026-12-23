@@ -50,37 +50,6 @@ describe Arrow::DuckLake do
         Arrow::DuckLake::Types.from_arrow_type(Arrow::DataType.null)
       end
     end
-
-    it "synthesizes all-null typed arrays and batches without leaking memory" do
-      with_checked_pool do |pool|
-        schema = Arrow::Schema.new([
-          Arrow::Field.new("b", Arrow::DataType.boolean, nullable: true),
-          Arrow::Field.new("i8", Arrow::DataType.int8, nullable: true),
-          Arrow::Field.new("i16", Arrow::DataType.int16, nullable: true),
-          Arrow::Field.new("i32", Arrow::DataType.int32, nullable: true),
-          Arrow::Field.new("i64", Arrow::DataType.int64, nullable: true),
-          Arrow::Field.new("u8", Arrow::DataType.uint8, nullable: true),
-          Arrow::Field.new("u16", Arrow::DataType.uint16, nullable: true),
-          Arrow::Field.new("u32", Arrow::DataType.uint32, nullable: true),
-          Arrow::Field.new("u64", Arrow::DataType.uint64, nullable: true),
-          Arrow::Field.new("f32", Arrow::DataType.float32, nullable: true),
-          Arrow::Field.new("f64", Arrow::DataType.float64, nullable: true),
-          Arrow::Field.new("s", Arrow::DataType.utf8_view, nullable: true),
-          Arrow::Field.new("bin", Arrow::DataType.binary_view, nullable: true),
-        ])
-        batch = Arrow::DuckLake::Types.null_batch(schema, 4, pool)
-        begin
-          batch.row_count.should eq(4)
-          batch.column_count.should eq(schema.size)
-          batch.columns.each do |col|
-            col.length.should eq(4)
-            col.null_count.should eq(4)
-          end
-        ensure
-          batch.release
-        end
-      end
-    end
   end
 
   describe "MetadataStore & Persistence" do
@@ -838,6 +807,287 @@ describe Arrow::DuckLake do
           b2.release
         end
       end
+    end
+
+    it "conforms to Arrow::Dataset::VersionedTable, Table#overwrite, WritableTable#append_stream, and pinned write guards" do
+      with_checked_pool do |pool|
+        store = ObjectStore::MemoryObjectStore.new
+        writer_cat = Arrow::DuckLake::Catalog.open(store, "versioned_lake")
+        writer_cat.create_schema("main")
+
+        schema = Arrow::Schema.new([
+          Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("label", Arrow::DataType.utf8_view, nullable: true),
+        ])
+        writer_cat.create_table("main", "events", schema)
+        tbl = writer_cat.table("main", "events")
+
+        # Open a second catalog instance to test refresh() across external commits
+        reader_cat = Arrow::DuckLake::Catalog.open(store, "versioned_lake")
+        reader_tbl = reader_cat.table("main", "events")
+
+        b1 = Arrow::RecordBatch.new(schema, [
+          Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+          Arrow::Utf8ViewArray.from_nullable(["one", "two"], pool: pool),
+        ] of Arrow::ColumnArray)
+        b2 = Arrow::RecordBatch.new(schema, [
+          Arrow::Int64Array.from_values([3_i64, 4_i64], pool: pool),
+          Arrow::Utf8ViewArray.from_nullable(["three", "four"], pool: pool),
+        ] of Arrow::ColumnArray)
+        b3 = Arrow::RecordBatch.new(schema, [
+          Arrow::Int64Array.from_values([100_i64], pool: pool),
+          Arrow::Utf8ViewArray.from_nullable(["overwritten"], pool: pool),
+        ] of Arrow::ColumnArray)
+
+        begin
+          sleep 2.milliseconds
+          snap1 = tbl.append([b1], pool: pool)
+          sleep 2.milliseconds
+          snap2 = tbl.append([b2], pool: pool)
+          sleep 2.milliseconds
+          snap3 = tbl.overwrite([b3], pool: pool)
+
+          # Verify VersionedTable trait dispatch
+          vt : Arrow::Dataset::VersionedTable = tbl
+          vt.pinned?.should be_false
+          vt.pinned_snapshot_id.should be_nil
+          vt.current_snapshot_id.should eq(snap3)
+
+          history = vt.snapshot_history
+          history.size.should eq(4) # create, append, append, overwrite
+          history.map(&.operation).should eq(["create", "append", "append", "overwrite"])
+          history[0].parent_id.should be_nil
+          history[1].parent_id.should eq(history[0].id)
+          history[2].parent_id.should eq(history[1].id)
+          history[3].parent_id.should eq(history[2].id)
+          history[3].id.should eq(snap3)
+
+          # at_snapshot time-travel
+          pinned1 = vt.at_snapshot(snap1)
+          pinned1.pinned?.should be_true
+          pinned1.pinned_snapshot_id.should eq(snap1)
+          pinned1.current_snapshot_id.should eq(snap1)
+          res1 = pinned1.read_batches(pool: pool)
+          begin
+            res1.flat_map { |b| b["id"].as(Arrow::Int64Array).to_a.compact }.should eq([1_i64, 2_i64])
+          ensure
+            res1.each(&.release)
+          end
+
+          # as_of(timestamp_ms) time-travel
+          ts_after_snap1 = history[1].timestamp_ms.not_nil!
+          as_of1 = vt.as_of(ts_after_snap1)
+          as_of1.pinned?.should be_true
+          as_of1.pinned_snapshot_id.should eq(snap1)
+
+          ts_after_snap2 = history[2].timestamp_ms.not_nil!
+          as_of2 = vt.as_of(ts_after_snap2)
+          as_of2.pinned_snapshot_id.should eq(snap2)
+          res2 = as_of2.read_batches(pool: pool)
+          begin
+            res2.flat_map { |b| b["id"].as(Arrow::Int64Array).to_a.compact }.should eq([1_i64, 2_i64, 3_i64, 4_i64])
+          ensure
+            res2.each(&.release)
+          end
+
+          expect_raises(Arrow::Dataset::NotFoundError) do
+            vt.as_of(0_i64)
+          end
+
+          # Latest view sees overwritten rows
+          latest_res = tbl.read_batches(pool: pool)
+          begin
+            latest_res.flat_map { |b| b["id"].as(Arrow::Int64Array).to_a.compact }.should eq([100_i64])
+            latest_res.flat_map { |b| b["label"].as(Arrow::Utf8ViewArray).to_a }.should eq(["overwritten"])
+          ensure
+            latest_res.each(&.release)
+          end
+
+          # refresh() reloads commits written by another catalog instance
+          reader_tbl.current_snapshot_id.should eq(history[0].id)
+          reader_tbl.refresh
+          reader_tbl.current_snapshot_id.should eq(snap3)
+          refreshed_res = reader_tbl.read_batches(pool: pool)
+          begin
+            refreshed_res.flat_map { |b| b["id"].as(Arrow::Int64Array).to_a.compact }.should eq([100_i64])
+          ensure
+            refreshed_res.each(&.release)
+          end
+
+          # WritableTable#append_stream roundtrip
+          writer_cat.create_table("main", "events_copy", schema)
+          dest : Arrow::Dataset::WritableTable = writer_cat.table("main", "events_copy")
+          dest.append_stream(as_of2.scan(pool: pool), pool: pool)
+          copy_res = dest.read_batches(pool: pool)
+          begin
+            copy_res.flat_map { |b| b["id"].as(Arrow::Int64Array).to_a.compact }.should eq([1_i64, 2_i64, 3_i64, 4_i64])
+          ensure
+            copy_res.each(&.release)
+          end
+
+          # Pinned-handle write guards reject every mutation cleanly
+          pinned_tbl = tbl.at_snapshot(snap1)
+          expect_raises(Arrow::DuckLake::DuckLakeError, /pinned/i) { pinned_tbl.append([b1], pool: pool) }
+          expect_raises(Arrow::DuckLake::DuckLakeError, /pinned/i) { pinned_tbl.overwrite([b1], pool: pool) }
+          expect_raises(Arrow::DuckLake::DuckLakeError, /pinned/i) { pinned_tbl.append_stream(Arrow::EmptyBatchStream.new(schema), pool: pool) }
+          expect_raises(Arrow::DuckLake::DuckLakeError, /pinned/i) { pinned_tbl.add_column("extra", Arrow::DataType.int64) }
+          expect_raises(Arrow::DuckLake::DuckLakeError, /pinned/i) { pinned_tbl.rename_column("label", "tag") }
+          expect_raises(Arrow::DuckLake::DuckLakeError, /pinned/i) { pinned_tbl.drop_column("label") }
+        ensure
+          b1.release
+          b2.release
+          b3.release
+        end
+      end
+    end
+
+    it "conforms to Arrow::Dataset::Catalog and shared Arrow::Dataset error markers" do
+      with_checked_pool do |pool|
+        store = ObjectStore::MemoryObjectStore.new
+        dl_cat = Arrow::DuckLake::Catalog.new(store, "cat_trait")
+        dl_cat.create_schema("analytics")
+        dl_cat.create_schema("staging")
+
+        schema = Arrow::Schema.new([
+          Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: true),
+        ])
+        dl_cat.create_table("analytics", "users", schema)
+        dl_cat.create_table("analytics", "orders", schema)
+
+        cat : Arrow::Dataset::Catalog = dl_cat
+        cat.list_namespaces.should eq([["analytics"], ["staging"]])
+        cat.list_tables(["analytics"]).should eq(["users", "orders"])
+        cat.list_tables(["staging"]).should be_empty
+        cat.list_tables([] of String).should be_empty
+
+        cat.table_exists?(["analytics"], "users").should be_true
+        cat.table_exists?(["analytics"], "missing").should be_false
+        cat.table_exists?([] of String, "users").should be_false
+
+        opened = cat.open_table(["analytics"], "users")
+        opened.schema.should eq(schema)
+
+        cat.drop_table(["analytics"], "orders")
+        cat.table_exists?(["analytics"], "orders").should be_false
+        cat.list_tables(["analytics"]).should eq(["users"])
+
+        # Shared error marker modules allow uniform rescue across lakehouse formats
+        expect_raises(Arrow::Dataset::NotFoundError) { cat.open_table(["analytics"], "orders") }
+        expect_raises(Arrow::Dataset::NotFoundError) { cat.open_table([] of String, "users") }
+        expect_raises(Arrow::Dataset::AlreadyExistsError) { dl_cat.create_schema("analytics") }
+        expect_raises(Arrow::Dataset::ConflictError) { dl_cat.drop_schema("analytics") }
+      end
+    end
+
+    it "wires columns: projection, metrics:, bloom_cache:, and Date32/Timestamp predicate normalization" do
+      with_checked_pool do |pool|
+        store = ObjectStore::MemoryObjectStore.new
+        catalog = Arrow::DuckLake::Catalog.new(store, "metrics_bloom")
+        catalog.create_schema("main")
+
+        schema = Arrow::Schema.new([
+          Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("code", Arrow::DataType.utf8_view, nullable: false),
+          Arrow::Field.new("day", Arrow::DataType.date32, nullable: false),
+        ])
+        catalog.create_table("main", "events", schema)
+
+        # 2024-01-01 = 19723 days since epoch; 2024-06-01 = 19875
+        b1 = Arrow::RecordBatch.new(schema, [
+          Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+          Arrow::Utf8ViewArray.from_values(["alpha", "beta"], pool: pool),
+          Arrow::Int32Array.from_values([19723, 19724], pool: pool, data_type: Arrow::DataType.date32),
+        ] of Arrow::ColumnArray)
+
+        b2 = Arrow::RecordBatch.new(schema, [
+          Arrow::Int64Array.from_values([10_i64, 20_i64], pool: pool),
+          Arrow::Utf8ViewArray.from_values(["gamma", "delta"], pool: pool),
+          Arrow::Int32Array.from_values([19875, 19876], pool: pool, data_type: Arrow::DataType.date32),
+        ] of Arrow::ColumnArray)
+
+        begin
+          opts = Arrow::Parquet::WriterOptions.new(bloom_filter_columns: ["code"])
+          catalog.append_batches("main", "events", [b1], pool, opts)
+          catalog.append_batches("main", "events", [b2], pool, opts)
+
+          tbl : Arrow::Dataset::Table = catalog.table("main", "events")
+
+          # Named columns: projection (reordered)
+          named = tbl.read_batches(columns: ["code", "id"], pool: pool)
+          begin
+            named.first.schema.column_names.should eq(["code", "id"])
+            named.flat_map { |b| b["code"].as(Arrow::Utf8ViewArray).to_a.compact }.should eq(["alpha", "beta", "gamma", "delta"])
+          ensure
+            named.each(&.release)
+          end
+
+          expect_raises(ArgumentError) { tbl.plan_scan(projection: [0], columns: ["id"]) }
+          expect_raises(Arrow::SchemaError) { tbl.plan_scan(columns: ["no_such_col"]) }
+
+          # ISO-8601 Date32 string literal predicate normalized via Arrow::Predicate.normalize_for_schema
+          date_metrics = Arrow::Stats::ReadMetrics.new
+          date_plan = tbl.plan_scan(
+            predicates: [Arrow::Predicate.gte("day", "2024-06-01")],
+            metrics: date_metrics,
+          )
+          date_plan.file_count.should eq(1)
+          date_plan.pruned_files.should eq(1)
+          date_metrics.files_total.should eq(2_i64)
+          date_metrics.files_pruned.should eq(1_i64)
+
+          date_res = date_plan.read_batches(pool: pool)
+          begin
+            date_res.flat_map { |b| b["id"].as(Arrow::Int64Array).to_a.compact }.should eq([10_i64, 20_i64])
+            date_metrics.files_read.should eq(1_i64)
+            date_metrics.rows_read.should eq(2_i64)
+          ensure
+            date_res.each(&.release)
+          end
+
+          # Bloom filter pruning + BloomFilterCache wiring (value within min..max ["alpha".."delta"] but absent)
+          bloom_cache = Arrow::Stats::BloomFilterCache.new
+          bloom_metrics = Arrow::Stats::ReadMetrics.new
+          # "avocado" falls between "alpha" and "beta" so min/max stats can't prune b1,
+          # while Bloom filter on "code" prunes b1's row group!
+          bloom_res = tbl.read_batches(
+            predicates: [Arrow::Predicate.eq("code", "avocado")],
+            pool: pool,
+            metrics: bloom_metrics,
+            bloom_cache: bloom_cache,
+          )
+          begin
+            bloom_res.should be_empty
+            bloom_metrics.files_total.should eq(2_i64)
+            bloom_metrics.files_pruned.should eq(1_i64)
+            bloom_metrics.row_groups_pruned.should eq(1_i64)
+            bloom_metrics.bloom_pruned.should eq(1_i64)
+            bloom_cache.size.should eq(1)
+          ensure
+            bloom_res.each(&.release)
+          end
+        ensure
+          b1.release
+          b2.release
+        end
+      end
+    end
+
+    it "roundtrips MetadataState JSON via FastJson including escaped strings and nulls" do
+      store = ObjectStore::MemoryObjectStore.new
+      cat = Arrow::DuckLake::Catalog.open(store, "json_fast")
+      cat.create_schema("s_\"quoted\"")
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("note", Arrow::DataType.utf8_view, nullable: true),
+      ])
+      cat.create_table("s_\"quoted\"", "t1", schema)
+      cat.add_column("s_\"quoted\"", "t1", "desc", Arrow::DataType.utf8_view, initial_default: "line1\nline2\\ok")
+
+      reopened = Arrow::DuckLake::Catalog.open(store, "json_fast")
+      reopened.schema_names.should eq(["s_\"quoted\""])
+      cols = reopened.table("s_\"quoted\"", "t1").columns
+      cols.map(&.column_name).should eq(["note", "desc"])
+      cols[1].initial_default.should eq("line1\nline2\\ok")
     end
   end
 end

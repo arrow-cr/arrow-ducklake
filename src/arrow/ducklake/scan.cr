@@ -67,6 +67,8 @@ module Arrow
       @columns : Array(ColumnRecord)
       @all_column_versions : Array(ColumnRecord)
       @meta_cache : ParquetMetaCache?
+      @metrics : Arrow::Stats::ReadMetrics?
+      @bloom_cache : Arrow::Stats::BloomFilterCache?
       @parquet_plan : Arrow::Dataset::ParquetScanPlan? = nil
 
       def initialize(
@@ -83,6 +85,8 @@ module Arrow
         predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
         @limit : Int64? = nil,
         @meta_cache : ParquetMetaCache? = nil,
+        @metrics : Arrow::Stats::ReadMetrics? = nil,
+        @bloom_cache : Arrow::Stats::BloomFilterCache? = nil,
       )
         @predicates = predicates.dup
         @schema = if proj = @projection
@@ -100,32 +104,16 @@ module Arrow
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         cancellation : Arrow::CancellationToken? = nil,
         parallel : Bool = true,
-        bloom_cache : Arrow::Parquet::BloomFilterCache? = nil,
         metrics : Arrow::Stats::ReadMetrics? = nil,
+        bloom_cache : Arrow::Stats::BloomFilterCache? = nil,
       ) : Arrow::BatchStream
         parquet_plan.open_stream(
           pool: pool,
           cancellation: cancellation,
           parallel: parallel,
-          metrics: metrics,
-          bloom_cache: bloom_cache,
+          metrics: metrics || @metrics,
+          bloom_cache: bloom_cache || @bloom_cache,
         )
-      end
-
-      def read_batches(
-        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
-        cancellation : Arrow::CancellationToken? = nil,
-        parallel : Bool = true,
-        bloom_cache : Arrow::Parquet::BloomFilterCache? = nil,
-        metrics : Arrow::Stats::ReadMetrics? = nil,
-      ) : Array(Arrow::RecordBatch)
-        open_stream(
-          pool: pool,
-          cancellation: cancellation,
-          parallel: parallel,
-          bloom_cache: bloom_cache,
-          metrics: metrics,
-        ).collect_batches
       end
 
       def describe(io : IO) : Nil
@@ -146,6 +134,8 @@ module Arrow
           predicates: @predicates,
           limit: @limit,
           meta_cache: @meta_cache,
+          bloom_cache: @bloom_cache,
+          metrics: @metrics,
           delete_mode: Arrow::Dataset::DeleteMode::Materialize,
           preserve_order: true,
           label: "DuckLakeScan(#{@table_name}@#{@snapshot_id})",

@@ -228,6 +228,8 @@ module Arrow
         @snapshots.last
       end
 
+      private alias FastJson = Arrow::Dataset::FastJson
+
       # Fast zero-key-allocation byte-pointer JSON parser for `MetadataState`,
       # falling back to `MetadataState.from_json` on any escaped/unusual JSON syntax.
       def self.from_json_bytes(raw : Bytes) : MetadataState
@@ -240,7 +242,7 @@ module Arrow
       private def self.try_parse_fast(raw : Bytes) : MetadataState?
         ptr = raw.to_unsafe
         len = raw.size
-        i = skip_ws(ptr, 0, len)
+        i = FastJson.skip_ws(ptr, 0, len)
         return nil unless i < len && ptr[i] == '{'.ord.to_u8
         i += 1
 
@@ -253,54 +255,54 @@ module Arrow
         file_column_stats : Array(FileColumnStats)? = nil
 
         while i < len
-          i = skip_ws(ptr, i, len)
+          i = FastJson.skip_ws(ptr, i, len)
           return nil if i >= len
           if ptr[i] == '}'.ord.to_u8
             i += 1
             break
           end
           if ptr[i] == ','.ord.to_u8
-            i = skip_ws(ptr, i + 1, len)
+            i = FastJson.skip_ws(ptr, i + 1, len)
           end
-          ks, ke, i = read_key_span(ptr, i, len)
-          return nil if ks < 0
-          klen = ke - ks
-          i = skip_ws(ptr, i, len)
+          kres = FastJson.read_key_span(ptr, i, len)
+          return nil unless kres
+          ks, klen, i = kres
+          i = FastJson.skip_ws(ptr, i, len)
           return nil unless i < len && ptr[i] == ':'.ord.to_u8
-          i = skip_ws(ptr, i + 1, len)
+          i = FastJson.skip_ws(ptr, i + 1, len)
           return nil if i >= len
 
-          if klen == 9 && eq_key?(ptr + ks, "snapshots")
+          if FastJson.match_key?(ptr, ks, klen, "snapshots")
             arr, ni = parse_snapshots(ptr, i, len)
             return nil unless arr
             snapshots = arr
             i = ni
-          elsif klen == 7 && eq_key?(ptr + ks, "schemas")
+          elsif FastJson.match_key?(ptr, ks, klen, "schemas")
             arr, ni = parse_schemas(ptr, i, len)
             return nil unless arr
             schemas = arr
             i = ni
-          elsif klen == 6 && eq_key?(ptr + ks, "tables")
+          elsif FastJson.match_key?(ptr, ks, klen, "tables")
             arr, ni = parse_tables(ptr, i, len)
             return nil unless arr
             tables = arr
             i = ni
-          elsif klen == 7 && eq_key?(ptr + ks, "columns")
+          elsif FastJson.match_key?(ptr, ks, klen, "columns")
             arr, ni = parse_columns(ptr, i, len)
             return nil unless arr
             columns = arr
             i = ni
-          elsif klen == 10 && eq_key?(ptr + ks, "data_files")
+          elsif FastJson.match_key?(ptr, ks, klen, "data_files")
             arr, ni = parse_data_files(ptr, i, len)
             return nil unless arr
             data_files = arr
             i = ni
-          elsif klen == 12 && eq_key?(ptr + ks, "delete_files")
+          elsif FastJson.match_key?(ptr, ks, klen, "delete_files")
             arr, ni = parse_delete_files(ptr, i, len)
             return nil unless arr
             delete_files = arr
             i = ni
-          elsif klen == 17 && eq_key?(ptr + ks, "file_column_stats")
+          elsif FastJson.match_key?(ptr, ks, klen, "file_column_stats")
             arr, ni = parse_file_column_stats(ptr, i, len)
             return nil unless arr
             file_column_stats = arr
@@ -322,119 +324,18 @@ module Arrow
         )
       end
 
-      @[AlwaysInline]
-      private def self.skip_ws(ptr : Pointer(UInt8), i : Int32, len : Int32) : Int32
-        while i < len
-          b = ptr[i]
-          break unless b == ' '.ord.to_u8 || b == '\t'.ord.to_u8 || b == '\n'.ord.to_u8 || b == '\r'.ord.to_u8
-          i += 1
-        end
-        i
-      end
-
-      @[AlwaysInline]
-      private def self.eq_key?(p : Pointer(UInt8), s : String) : Bool
-        Arrow::AlignedLibC.memcmp(p.as(Void*), s.to_unsafe.as(Void*), s.bytesize.to_u64) == 0
-      end
-
-      @[AlwaysInline]
-      private def self.read_key_span(ptr : Pointer(UInt8), i : Int32, len : Int32) : {Int32, Int32, Int32}
-        return {-1, -1, i} unless i < len && ptr[i] == '"'.ord.to_u8
-        ks = i + 1
-        ke = ks
-        while ke < len
-          b = ptr[ke]
-          return {ks, ke, ke + 1} if b == '"'.ord.to_u8
-          return {-1, -1, i} if b == '\\'.ord.to_u8
-          ke += 1
-        end
-        {-1, -1, i}
-      end
-
-      @[AlwaysInline]
-      private def self.read_str(ptr : Pointer(UInt8), i : Int32, len : Int32) : {String?, Int32}
-        return {nil, i} unless i < len && ptr[i] == '"'.ord.to_u8
-        s = i + 1
-        e = s
-        while e < len
-          b = ptr[e]
-          return {String.new(Bytes.new(ptr + s, e - s)), e + 1} if b == '"'.ord.to_u8
-          return {nil, i} if b == '\\'.ord.to_u8 || b < 0x20_u8
-          e += 1
-        end
-        {nil, i}
-      end
-
-      @[AlwaysInline]
-      private def self.read_nullable_str(ptr : Pointer(UInt8), i : Int32, len : Int32) : {String?, Int32, Bool}
-        if i + 4 <= len && ptr[i] == 'n'.ord.to_u8 && eq_key?(ptr + i, "null")
-          return {nil, i + 4, true}
-        end
-        s, ni = read_str(ptr, i, len)
-        s ? {s, ni, true} : {nil, i, false}
-      end
-
-      @[AlwaysInline]
-      private def self.read_i64(ptr : Pointer(UInt8), i : Int32, len : Int32) : {Int64?, Int32}
-        p = i
-        neg = false
-        if p < len && ptr[p] == '-'.ord.to_u8
-          neg = true
-          p += 1
-        end
-        start = p
-        acc = 0_u64
-        while p < len
-          b = ptr[p]
-          break if b < '0'.ord.to_u8 || b > '9'.ord.to_u8
-          return {nil, i} if acc > 922337203685477580_u64
-          acc = acc * 10_u64 + (b - '0'.ord.to_u8).to_u64
-          p += 1
-        end
-        return {nil, i} if p == start
-        val = if neg
-                return {Int64::MIN, p} if acc == 9223372036854775808_u64
-                return {nil, i} if acc > 9223372036854775807_u64
-                -(acc.to_i64)
-              else
-                return {nil, i} if acc > 9223372036854775807_u64
-                acc.to_i64
-              end
-        {val, p}
-      end
-
-      @[AlwaysInline]
-      private def self.read_nullable_i64(ptr : Pointer(UInt8), i : Int32, len : Int32) : {Int64?, Int32, Bool}
-        if i + 4 <= len && ptr[i] == 'n'.ord.to_u8 && eq_key?(ptr + i, "null")
-          return {nil, i + 4, true}
-        end
-        v, ni = read_i64(ptr, i, len)
-        v ? {v, ni, true} : {nil, i, false}
-      end
-
-      @[AlwaysInline]
-      private def self.read_bool(ptr : Pointer(UInt8), i : Int32, len : Int32) : {Bool?, Int32}
-        if i + 4 <= len && eq_key?(ptr + i, "true")
-          {true, i + 4}
-        elsif i + 5 <= len && eq_key?(ptr + i, "false")
-          {false, i + 5}
-        else
-          {nil, i}
-        end
-      end
-
       private def self.parse_array(ptr : Pointer(UInt8), i : Int32, len : Int32, & : Int32 -> {Int32, Bool}) : Int32
         return -1 unless i < len && ptr[i] == '['.ord.to_u8
-        i = skip_ws(ptr, i + 1, len)
+        i = FastJson.skip_ws(ptr, i + 1, len)
         return -1 if i >= len
         return i + 1 if ptr[i] == ']'.ord.to_u8
         loop do
           ni, ok = yield i
           return -1 unless ok
-          i = skip_ws(ptr, ni, len)
+          i = FastJson.skip_ws(ptr, ni, len)
           return -1 if i >= len
           if ptr[i] == ','.ord.to_u8
-            i = skip_ws(ptr, i + 1, len)
+            i = FastJson.skip_ws(ptr, i + 1, len)
           elsif ptr[i] == ']'.ord.to_u8
             return i + 1
           else
@@ -445,22 +346,23 @@ module Arrow
 
       private def self.parse_object(ptr : Pointer(UInt8), i : Int32, len : Int32, & : Int32, Int32, Int32 -> {Int32, Bool}) : Int32
         return -1 unless i < len && ptr[i] == '{'.ord.to_u8
-        i = skip_ws(ptr, i + 1, len)
+        i = FastJson.skip_ws(ptr, i + 1, len)
         return -1 if i >= len
         return i + 1 if ptr[i] == '}'.ord.to_u8
         loop do
-          ks, ke, i = read_key_span(ptr, i, len)
-          return -1 if ks < 0
-          i = skip_ws(ptr, i, len)
+          kres = FastJson.read_key_span(ptr, i, len)
+          return -1 unless kres
+          ks, klen, i = kres
+          i = FastJson.skip_ws(ptr, i, len)
           return -1 unless i < len && ptr[i] == ':'.ord.to_u8
-          i = skip_ws(ptr, i + 1, len)
+          i = FastJson.skip_ws(ptr, i + 1, len)
           return -1 if i >= len
-          ni, ok = yield ks, ke - ks, i
+          ni, ok = yield ks, klen, i
           return -1 unless ok
-          i = skip_ws(ptr, ni, len)
+          i = FastJson.skip_ws(ptr, ni, len)
           return -1 if i >= len
           if ptr[i] == ','.ord.to_u8
-            i = skip_ws(ptr, i + 1, len)
+            i = FastJson.skip_ws(ptr, i + 1, len)
           elsif ptr[i] == '}'.ord.to_u8
             return i + 1
           else
@@ -474,17 +376,18 @@ module Arrow
         ni = parse_array(ptr, i, len) do |pos|
           sid = 0_i64; stime = 0_i64; sver = 0_i64; ncat = 0_i64; nfile = 0_i64
           ep = parse_object(ptr, pos, len) do |ks, klen, vp|
-            v, np = read_i64(ptr, vp, len)
-            next {vp, false} unless v
-            if klen == 11 && eq_key?(ptr + ks, "snapshot_id")
+            res = FastJson.read_i64(ptr, vp, len)
+            next {vp, false} unless res
+            v, np = res
+            if FastJson.match_key?(ptr, ks, klen, "snapshot_id")
               sid = v
-            elsif klen == 13 && eq_key?(ptr + ks, "snapshot_time")
+            elsif FastJson.match_key?(ptr, ks, klen, "snapshot_time")
               stime = v
-            elsif klen == 14 && eq_key?(ptr + ks, "schema_version")
+            elsif FastJson.match_key?(ptr, ks, klen, "schema_version")
               sver = v
-            elsif klen == 15 && eq_key?(ptr + ks, "next_catalog_id")
+            elsif FastJson.match_key?(ptr, ks, klen, "next_catalog_id")
               ncat = v
-            elsif klen == 12 && eq_key?(ptr + ks, "next_file_id")
+            elsif FastJson.match_key?(ptr, ks, klen, "next_file_id")
               nfile = v
             else
               next {vp, false}
@@ -503,18 +406,18 @@ module Arrow
         ni = parse_array(ptr, i, len) do |pos|
           sid = 0_i64; uuid = ""; bsnap = 0_i64; esnap : Int64? = nil; name = ""; path = ""
           ep = parse_object(ptr, pos, len) do |ks, klen, vp|
-            if klen == 9 && eq_key?(ptr + ks, "schema_id")
-              v, np = read_i64(ptr, vp, len); next {vp, false} unless v; sid = v; {np, true}
-            elsif klen == 11 && eq_key?(ptr + ks, "schema_uuid")
-              s, np = read_str(ptr, vp, len); next {vp, false} unless s; uuid = s; {np, true}
-            elsif klen == 14 && eq_key?(ptr + ks, "begin_snapshot")
-              v, np = read_i64(ptr, vp, len); next {vp, false} unless v; bsnap = v; {np, true}
-            elsif klen == 12 && eq_key?(ptr + ks, "end_snapshot")
-              v, np, ok = read_nullable_i64(ptr, vp, len); next {vp, false} unless ok; esnap = v; {np, true}
-            elsif klen == 11 && eq_key?(ptr + ks, "schema_name")
-              s, np = read_str(ptr, vp, len); next {vp, false} unless s; name = s; {np, true}
-            elsif klen == 4 && eq_key?(ptr + ks, "path")
-              s, np = read_str(ptr, vp, len); next {vp, false} unless s; path = s; {np, true}
+            if FastJson.match_key?(ptr, ks, klen, "schema_id")
+              res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; sid, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "schema_uuid")
+              res = FastJson.read_string(ptr, vp, len); next {vp, false} unless res; uuid, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "begin_snapshot")
+              res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; bsnap, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "end_snapshot")
+              v, np, ok = FastJson.read_nullable_i64(ptr, vp, len); next {vp, false} unless ok; esnap = v; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "schema_name")
+              res = FastJson.read_string(ptr, vp, len); next {vp, false} unless res; name, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "path")
+              res = FastJson.read_string(ptr, vp, len); next {vp, false} unless res; path, np = res; {np, true}
             else
               {vp, false}
             end
@@ -531,20 +434,20 @@ module Arrow
         ni = parse_array(ptr, i, len) do |pos|
           tid = 0_i64; uuid = ""; bsnap = 0_i64; esnap : Int64? = nil; sid = 0_i64; name = ""; path = ""
           ep = parse_object(ptr, pos, len) do |ks, klen, vp|
-            if klen == 8 && eq_key?(ptr + ks, "table_id")
-              v, np = read_i64(ptr, vp, len); next {vp, false} unless v; tid = v; {np, true}
-            elsif klen == 10 && eq_key?(ptr + ks, "table_uuid")
-              s, np = read_str(ptr, vp, len); next {vp, false} unless s; uuid = s; {np, true}
-            elsif klen == 14 && eq_key?(ptr + ks, "begin_snapshot")
-              v, np = read_i64(ptr, vp, len); next {vp, false} unless v; bsnap = v; {np, true}
-            elsif klen == 12 && eq_key?(ptr + ks, "end_snapshot")
-              v, np, ok = read_nullable_i64(ptr, vp, len); next {vp, false} unless ok; esnap = v; {np, true}
-            elsif klen == 9 && eq_key?(ptr + ks, "schema_id")
-              v, np = read_i64(ptr, vp, len); next {vp, false} unless v; sid = v; {np, true}
-            elsif klen == 10 && eq_key?(ptr + ks, "table_name")
-              s, np = read_str(ptr, vp, len); next {vp, false} unless s; name = s; {np, true}
-            elsif klen == 4 && eq_key?(ptr + ks, "path")
-              s, np = read_str(ptr, vp, len); next {vp, false} unless s; path = s; {np, true}
+            if FastJson.match_key?(ptr, ks, klen, "table_id")
+              res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; tid, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "table_uuid")
+              res = FastJson.read_string(ptr, vp, len); next {vp, false} unless res; uuid, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "begin_snapshot")
+              res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; bsnap, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "end_snapshot")
+              v, np, ok = FastJson.read_nullable_i64(ptr, vp, len); next {vp, false} unless ok; esnap = v; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "schema_id")
+              res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; sid, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "table_name")
+              res = FastJson.read_string(ptr, vp, len); next {vp, false} unless res; name, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "path")
+              res = FastJson.read_string(ptr, vp, len); next {vp, false} unless res; path, np = res; {np, true}
             else
               {vp, false}
             end
@@ -562,24 +465,24 @@ module Arrow
           cid = 0_i64; bsnap = 0_i64; esnap : Int64? = nil; tid = 0_i64; corder = 0
           cname = ""; ctype = ""; nullable = true; init_def : String? = nil
           ep = parse_object(ptr, pos, len) do |ks, klen, vp|
-            if klen == 9 && eq_key?(ptr + ks, "column_id")
-              v, np = read_i64(ptr, vp, len); next {vp, false} unless v; cid = v; {np, true}
-            elsif klen == 14 && eq_key?(ptr + ks, "begin_snapshot")
-              v, np = read_i64(ptr, vp, len); next {vp, false} unless v; bsnap = v; {np, true}
-            elsif klen == 12 && eq_key?(ptr + ks, "end_snapshot")
-              v, np, ok = read_nullable_i64(ptr, vp, len); next {vp, false} unless ok; esnap = v; {np, true}
-            elsif klen == 8 && eq_key?(ptr + ks, "table_id")
-              v, np = read_i64(ptr, vp, len); next {vp, false} unless v; tid = v; {np, true}
-            elsif klen == 12 && eq_key?(ptr + ks, "column_order")
-              v, np = read_i64(ptr, vp, len); next {vp, false} unless v; corder = v.to_i32; {np, true}
-            elsif klen == 11 && eq_key?(ptr + ks, "column_name")
-              s, np = read_str(ptr, vp, len); next {vp, false} unless s; cname = s; {np, true}
-            elsif klen == 11 && eq_key?(ptr + ks, "column_type")
-              s, np = read_str(ptr, vp, len); next {vp, false} unless s; ctype = s; {np, true}
-            elsif klen == 8 && eq_key?(ptr + ks, "nullable")
-              b, np = read_bool(ptr, vp, len); next {vp, false} if b.nil?; nullable = b; {np, true}
-            elsif klen == 15 && eq_key?(ptr + ks, "initial_default")
-              s, np, ok = read_nullable_str(ptr, vp, len); next {vp, false} unless ok; init_def = s; {np, true}
+            if FastJson.match_key?(ptr, ks, klen, "column_id")
+              res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; cid, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "begin_snapshot")
+              res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; bsnap, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "end_snapshot")
+              v, np, ok = FastJson.read_nullable_i64(ptr, vp, len); next {vp, false} unless ok; esnap = v; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "table_id")
+              res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; tid, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "column_order")
+              res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; v, np = res; corder = v.to_i32; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "column_name")
+              res = FastJson.read_string(ptr, vp, len); next {vp, false} unless res; cname, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "column_type")
+              res = FastJson.read_string(ptr, vp, len); next {vp, false} unless res; ctype, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "nullable")
+              res = FastJson.read_bool(ptr, vp, len); next {vp, false} unless res; nullable, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "initial_default")
+              s, np, ok = FastJson.read_nullable_string(ptr, vp, len); next {vp, false} unless ok; init_def = s; {np, true}
             else
               {vp, false}
             end
@@ -597,26 +500,26 @@ module Arrow
           dfid = 0_i64; tid = 0_i64; bsnap = 0_i64; esnap : Int64? = nil
           forder = 0_i64; path = ""; fmt = "PARQUET"; rcnt = 0_i64; fsize = 0_i64; rstart = 0_i64
           ep = parse_object(ptr, pos, len) do |ks, klen, vp|
-            if klen == 12 && eq_key?(ptr + ks, "data_file_id")
-              v, np = read_i64(ptr, vp, len); next {vp, false} unless v; dfid = v; {np, true}
-            elsif klen == 8 && eq_key?(ptr + ks, "table_id")
-              v, np = read_i64(ptr, vp, len); next {vp, false} unless v; tid = v; {np, true}
-            elsif klen == 14 && eq_key?(ptr + ks, "begin_snapshot")
-              v, np = read_i64(ptr, vp, len); next {vp, false} unless v; bsnap = v; {np, true}
-            elsif klen == 12 && eq_key?(ptr + ks, "end_snapshot")
-              v, np, ok = read_nullable_i64(ptr, vp, len); next {vp, false} unless ok; esnap = v; {np, true}
-            elsif klen == 10 && eq_key?(ptr + ks, "file_order")
-              v, np = read_i64(ptr, vp, len); next {vp, false} unless v; forder = v; {np, true}
-            elsif klen == 4 && eq_key?(ptr + ks, "path")
-              s, np = read_str(ptr, vp, len); next {vp, false} unless s; path = s; {np, true}
-            elsif klen == 11 && eq_key?(ptr + ks, "file_format")
-              s, np = read_str(ptr, vp, len); next {vp, false} unless s; fmt = s; {np, true}
-            elsif klen == 12 && eq_key?(ptr + ks, "record_count")
-              v, np = read_i64(ptr, vp, len); next {vp, false} unless v; rcnt = v; {np, true}
-            elsif klen == 15 && eq_key?(ptr + ks, "file_size_bytes")
-              v, np = read_i64(ptr, vp, len); next {vp, false} unless v; fsize = v; {np, true}
-            elsif klen == 12 && eq_key?(ptr + ks, "row_id_start")
-              v, np = read_i64(ptr, vp, len); next {vp, false} unless v; rstart = v; {np, true}
+            if FastJson.match_key?(ptr, ks, klen, "data_file_id")
+              res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; dfid, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "table_id")
+              res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; tid, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "begin_snapshot")
+              res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; bsnap, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "end_snapshot")
+              v, np, ok = FastJson.read_nullable_i64(ptr, vp, len); next {vp, false} unless ok; esnap = v; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "file_order")
+              res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; forder, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "path")
+              res = FastJson.read_string(ptr, vp, len); next {vp, false} unless res; path, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "file_format")
+              res = FastJson.read_string(ptr, vp, len); next {vp, false} unless res; fmt, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "record_count")
+              res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; rcnt, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "file_size_bytes")
+              res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; fsize, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "row_id_start")
+              res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; rstart, np = res; {np, true}
             else
               {vp, false}
             end
@@ -634,22 +537,22 @@ module Arrow
           delid = 0_i64; tid = 0_i64; bsnap = 0_i64; esnap : Int64? = nil
           dfid = 0_i64; path = ""; dcnt = 0_i64; fsize = 0_i64
           ep = parse_object(ptr, pos, len) do |ks, klen, vp|
-            if klen == 14 && eq_key?(ptr + ks, "delete_file_id")
-              v, np = read_i64(ptr, vp, len); next {vp, false} unless v; delid = v; {np, true}
-            elsif klen == 8 && eq_key?(ptr + ks, "table_id")
-              v, np = read_i64(ptr, vp, len); next {vp, false} unless v; tid = v; {np, true}
-            elsif klen == 14 && eq_key?(ptr + ks, "begin_snapshot")
-              v, np = read_i64(ptr, vp, len); next {vp, false} unless v; bsnap = v; {np, true}
-            elsif klen == 12 && eq_key?(ptr + ks, "end_snapshot")
-              v, np, ok = read_nullable_i64(ptr, vp, len); next {vp, false} unless ok; esnap = v; {np, true}
-            elsif klen == 12 && eq_key?(ptr + ks, "data_file_id")
-              v, np = read_i64(ptr, vp, len); next {vp, false} unless v; dfid = v; {np, true}
-            elsif klen == 4 && eq_key?(ptr + ks, "path")
-              s, np = read_str(ptr, vp, len); next {vp, false} unless s; path = s; {np, true}
-            elsif klen == 12 && eq_key?(ptr + ks, "delete_count")
-              v, np = read_i64(ptr, vp, len); next {vp, false} unless v; dcnt = v; {np, true}
-            elsif klen == 15 && eq_key?(ptr + ks, "file_size_bytes")
-              v, np = read_i64(ptr, vp, len); next {vp, false} unless v; fsize = v; {np, true}
+            if FastJson.match_key?(ptr, ks, klen, "delete_file_id")
+              res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; delid, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "table_id")
+              res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; tid, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "begin_snapshot")
+              res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; bsnap, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "end_snapshot")
+              v, np, ok = FastJson.read_nullable_i64(ptr, vp, len); next {vp, false} unless ok; esnap = v; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "data_file_id")
+              res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; dfid, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "path")
+              res = FastJson.read_string(ptr, vp, len); next {vp, false} unless res; path, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "delete_count")
+              res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; dcnt, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "file_size_bytes")
+              res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; fsize, np = res; {np, true}
             else
               {vp, false}
             end
@@ -667,20 +570,20 @@ module Arrow
           dfid = 0_i64; tid = 0_i64; cid = 0_i64; vcnt = 0_i64; ncnt = 0_i64
           min_v : String? = nil; max_v : String? = nil
           ep = parse_object(ptr, pos, len) do |ks, klen, vp|
-            if klen == 12 && eq_key?(ptr + ks, "data_file_id")
-              v, np = read_i64(ptr, vp, len); next {vp, false} unless v; dfid = v; {np, true}
-            elsif klen == 8 && eq_key?(ptr + ks, "table_id")
-              v, np = read_i64(ptr, vp, len); next {vp, false} unless v; tid = v; {np, true}
-            elsif klen == 9 && eq_key?(ptr + ks, "column_id")
-              v, np = read_i64(ptr, vp, len); next {vp, false} unless v; cid = v; {np, true}
-            elsif klen == 11 && eq_key?(ptr + ks, "value_count")
-              v, np = read_i64(ptr, vp, len); next {vp, false} unless v; vcnt = v; {np, true}
-            elsif klen == 10 && eq_key?(ptr + ks, "null_count")
-              v, np = read_i64(ptr, vp, len); next {vp, false} unless v; ncnt = v; {np, true}
-            elsif klen == 9 && eq_key?(ptr + ks, "min_value")
-              s, np, ok = read_nullable_str(ptr, vp, len); next {vp, false} unless ok; min_v = s; {np, true}
-            elsif klen == 9 && eq_key?(ptr + ks, "max_value")
-              s, np, ok = read_nullable_str(ptr, vp, len); next {vp, false} unless ok; max_v = s; {np, true}
+            if FastJson.match_key?(ptr, ks, klen, "data_file_id")
+              res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; dfid, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "table_id")
+              res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; tid, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "column_id")
+              res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; cid, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "value_count")
+              res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; vcnt, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "null_count")
+              res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; ncnt, np = res; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "min_value")
+              s, np, ok = FastJson.read_nullable_string(ptr, vp, len); next {vp, false} unless ok; min_v = s; {np, true}
+            elsif FastJson.match_key?(ptr, ks, klen, "max_value")
+              s, np, ok = FastJson.read_nullable_string(ptr, vp, len); next {vp, false} unless ok; max_v = s; {np, true}
             else
               {vp, false}
             end

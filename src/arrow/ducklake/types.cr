@@ -1,7 +1,6 @@
 module Arrow
   module DuckLake
-    # Bidirectional mapping between DuckLake SQL column type strings and `Arrow::DataType`,
-    # plus typed null-column synthesis for schema evolution.
+    # Bidirectional mapping between DuckLake SQL column type strings and `Arrow::DataType`.
     module Types
       extend self
 
@@ -61,25 +60,6 @@ module Arrow
         else
           raise Arrow::UnsupportedError.new("Unsupported DuckLake column type: #{type_str.inspect}")
         end
-      end
-
-      # Synthesizes an all-null typed `Arrow::ColumnArray` of length `length` for
-      # columns added via schema evolution when reading older Parquet files.
-      def null_array(
-        dt : Arrow::DataType,
-        length : Int32,
-        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
-      ) : Arrow::ColumnArray
-        Arrow::Dataset::ParquetScanHelpers.null_array(dt, length, pool)
-      end
-
-      # Synthesizes an all-null `Arrow::RecordBatch` with `row_count` rows matching `schema`.
-      def null_batch(
-        schema : Arrow::Schema,
-        row_count : Int32,
-        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
-      ) : Arrow::RecordBatch
-        Arrow::Dataset::ParquetScanHelpers.build_null_batch(schema, row_count, pool)
       end
     end
   end
