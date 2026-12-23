@@ -710,4 +710,134 @@ describe Arrow::DuckLake do
       end
     end
   end
+
+  describe "Arrow::Dataset::WritableTable & Arrow::Dataset::ScanPlan conformance" do
+    it "operates through generic Arrow::Dataset::Table / WritableTable / ScanPlan interfaces with zero memory leaks" do
+      with_checked_pool do |pool|
+        store = ObjectStore::MemoryObjectStore.new
+        catalog = Arrow::DuckLake::Catalog.new(store, "dataset_iface")
+        catalog.create_schema("ds")
+
+        schema = Arrow::Schema.new([
+          Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("label", Arrow::DataType.utf8_view, nullable: true),
+        ])
+        catalog.create_table("ds", "records", schema)
+
+        writable : Arrow::Dataset::WritableTable = catalog.table("ds", "records")
+        table : Arrow::Dataset::Table = writable
+        table.schema.should eq(schema)
+
+        b1 = Arrow::RecordBatch.new(schema, [
+          Arrow::Int64Array.from_values([1_i64, 2_i64, 3_i64], pool: pool),
+          Arrow::Utf8ViewArray.from_nullable(["a", "b", nil], pool: pool),
+        ] of Arrow::ColumnArray)
+
+        b2 = Arrow::RecordBatch.new(schema, [
+          Arrow::Int64Array.from_values([10_i64, 20_i64, 30_i64], pool: pool),
+          Arrow::Utf8ViewArray.from_nullable(["x", "y", "z"], pool: pool),
+        ] of Arrow::ColumnArray)
+
+        begin
+          snap1 = writable.append([b1], pool: pool)
+          snap2 = writable.append([b2], pool: pool)
+          snap2.should be > snap1
+
+          # Generic ScanPlan inspection, pruning, and describe
+          plan : Arrow::Dataset::ScanPlan = table.plan_scan(
+            projection: [0],
+            predicates: [Arrow::Predicate.gte("id", 10_i64)],
+          )
+          plan.full_schema.should eq(schema)
+          plan.schema.fields.map(&.name).should eq(["id"])
+          plan.file_count.should eq(1)
+          plan.pruned_files.should eq(1)
+          plan.describe.should contain("DuckLakeScan(ds.records@#{snap2})")
+          plan.describe.should contain("files=1")
+          plan.describe.should contain("pruned_files=1")
+
+          # Generic ScanPlan#read_batches (parallel and sequential)
+          [true, false].each do |par|
+            batches = plan.read_batches(pool: pool, parallel: par)
+            begin
+              ids = batches.flat_map { |b| b["id"].as(Arrow::Int64Array).to_a.compact }
+              ids.should eq([10_i64, 20_i64, 30_i64])
+            ensure
+              batches.each(&.release)
+            end
+          end
+
+          # Generic Table#scan with deterministic file_order across multiple files & limit
+          all_batches = table.read_batches(pool: pool, parallel: true)
+          begin
+            ids = all_batches.flat_map { |b| b["id"].as(Arrow::Int64Array).to_a.compact }
+            ids.should eq([1_i64, 2_i64, 3_i64, 10_i64, 20_i64, 30_i64])
+          ensure
+            all_batches.each(&.release)
+          end
+
+          # Generic Table#scan with cancellation token
+          cancel = Arrow::CancellationToken.new
+          cancel.cancel
+          cancelled_batches = table.scan(pool: pool, cancellation: cancel).collect_batches
+          cancelled_batches.should be_empty
+
+          # IS NULL / IS NOT NULL file pruning via Arrow::Stats::Pruner
+          plan_is_null : Arrow::Dataset::ScanPlan = table.plan_scan(predicates: [Arrow::Predicate.is_null("label")])
+          plan_is_null.file_count.should eq(1)
+          plan_is_null.pruned_files.should eq(1)
+
+          # Positional delete materialized semantics (no SelectionVector attached)
+          first_file = catalog.active_data_files("ds", "records").first
+          catalog.write_delete_file("ds", "records", first_file.data_file_id, [1_i64], pool)
+
+          del_batches = table.read_batches(pool: pool, parallel: true)
+          begin
+            del_batches.each { |b| b.selection.should be_nil }
+            ids = del_batches.flat_map { |b| b["id"].as(Arrow::Int64Array).to_a.compact }
+            ids.should eq([1_i64, 3_i64, 10_i64, 20_i64, 30_i64])
+          ensure
+            del_batches.each(&.release)
+          end
+
+          # DuckLake-specific snapshot_id override on Table#read_batches
+          snap1_batches = catalog.table("ds", "records").read_batches(snapshot_id: snap1, pool: pool)
+          begin
+            ids = snap1_batches.flat_map { |b| b["id"].as(Arrow::Int64Array).to_a.compact }
+            ids.should eq([1_i64, 2_i64, 3_i64])
+          ensure
+            snap1_batches.each(&.release)
+          end
+
+          # Early stream close across multiple files leaks zero bytes (sequential & parallel)
+          writable.append([b1], pool: pool)
+          writable.append([b2], pool: pool)
+          [true, false].each do |par|
+            stream = table.scan(pool: pool, parallel: par)
+            begin
+              first_batch = stream.next_batch.not_nil!
+              first_batch.row_count.should be > 0
+              first_batch.release
+            ensure
+              stream.close
+            end
+          end
+
+          # Backwards-compatible aliases resolve to shared Arrow::Predicate / Arrow::Dataset types
+          Arrow::DuckLake::FilePredicate.should eq(Arrow::Predicate)
+          Arrow::DuckLake::CachedParquetMeta.should eq(Arrow::Dataset::CachedParquetMeta)
+          Arrow::DuckLake::ParquetMetaCache.should eq(Arrow::Dataset::ParquetMetaCache)
+          Arrow::DuckLake::ScanScratch.should eq(Arrow::Dataset::ScanScratch)
+          Arrow::DuckLake::ParquetScratchPool.should eq(Arrow::Dataset::ParquetScratchPool)
+          Arrow::DuckLake::FastParquetIO.should eq(Arrow::Dataset::FastParquetIO)
+          {% if flag?(:execution_context) %}
+            Arrow::DuckLake::ParallelScanContext.should eq(Arrow::Dataset::ParallelScanContext)
+          {% end %}
+        ensure
+          b1.release
+          b2.release
+        end
+      end
+    end
+  end
 end

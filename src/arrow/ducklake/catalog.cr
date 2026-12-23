@@ -1,8 +1,11 @@
 module Arrow
   module DuckLake
     # Arrow-native handle to a DuckLake table (at the latest snapshot or pinned to a
-    # specific historical snapshot for time-travel queries).
+    # specific historical snapshot for time-travel queries). Implements
+    # `Arrow::Dataset::WritableTable`.
     class Table
+      include Arrow::Dataset::WritableTable
+
       getter catalog : Catalog
       getter schema_name : String
       getter table_name : String
@@ -77,12 +80,13 @@ module Arrow
         )
       end
 
-      def scan_plan(
+      def plan_scan(
         projection : Array(Int32)? = nil,
-        predicates : Array(Arrow::Parquet::RowGroupPredicate) = [] of Arrow::Parquet::RowGroupPredicate,
+        predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
         limit : Int64? = nil,
+        snapshot_id : Int64? = nil,
       ) : ScanPlan
-        snap_id = effective_snapshot_id
+        snap_id = snapshot_id || effective_snapshot_id
         has_preds = !predicates.empty?
         pred_col_names = has_preds ? FilePruner.collect_predicate_columns(predicates) : nil
         files, cols, stats_by_file, all_col_versions, dels_by_file = @catalog.snapshot_scan_plan_state(
@@ -130,28 +134,95 @@ module Arrow
         )
       end
 
-      def open_stream(
+      def scan_plan(
         projection : Array(Int32)? = nil,
-        predicates : Array(Arrow::Parquet::RowGroupPredicate) = [] of Arrow::Parquet::RowGroupPredicate,
+        predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
+        limit : Int64? = nil,
+        snapshot_id : Int64? = nil,
+      ) : ScanPlan
+        plan_scan(
+          projection: projection,
+          predicates: predicates,
+          limit: limit,
+          snapshot_id: snapshot_id,
+        )
+      end
+
+      def scan(
+        projection : Array(Int32)? = nil,
+        predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
         limit : Int64? = nil,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+        cancellation : Arrow::CancellationToken? = nil,
+        parallel : Bool = true,
         bloom_cache : Arrow::Parquet::BloomFilterCache? = nil,
-        metrics : Arrow::Parquet::ReadMetrics? = nil,
+        metrics : Arrow::Stats::ReadMetrics? = nil,
+        snapshot_id : Int64? = nil,
       ) : Arrow::BatchStream
-        scan_plan(projection: projection, predicates: predicates, limit: limit)
-          .open_stream(pool: pool, bloom_cache: bloom_cache, metrics: metrics)
+        plan_scan(projection: projection, predicates: predicates, limit: limit, snapshot_id: snapshot_id)
+          .open_stream(
+            pool: pool,
+            cancellation: cancellation,
+            parallel: parallel,
+            bloom_cache: bloom_cache,
+            metrics: metrics,
+          )
+      end
+
+      def open_stream(
+        projection : Array(Int32)? = nil,
+        predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
+        limit : Int64? = nil,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+        cancellation : Arrow::CancellationToken? = nil,
+        parallel : Bool = true,
+        bloom_cache : Arrow::Parquet::BloomFilterCache? = nil,
+        metrics : Arrow::Stats::ReadMetrics? = nil,
+        snapshot_id : Int64? = nil,
+      ) : Arrow::BatchStream
+        scan(
+          projection: projection,
+          predicates: predicates,
+          limit: limit,
+          pool: pool,
+          cancellation: cancellation,
+          parallel: parallel,
+          bloom_cache: bloom_cache,
+          metrics: metrics,
+          snapshot_id: snapshot_id,
+        )
       end
 
       def read_batches(
         projection : Array(Int32)? = nil,
-        predicates : Array(Arrow::Parquet::RowGroupPredicate) = [] of Arrow::Parquet::RowGroupPredicate,
+        predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
         limit : Int64? = nil,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+        cancellation : Arrow::CancellationToken? = nil,
+        parallel : Bool = true,
         bloom_cache : Arrow::Parquet::BloomFilterCache? = nil,
-        metrics : Arrow::Parquet::ReadMetrics? = nil,
+        metrics : Arrow::Stats::ReadMetrics? = nil,
+        snapshot_id : Int64? = nil,
       ) : Array(Arrow::RecordBatch)
-        scan_plan(projection: projection, predicates: predicates, limit: limit)
-          .read_batches(pool: pool, bloom_cache: bloom_cache, metrics: metrics)
+        scan(
+          projection: projection,
+          predicates: predicates,
+          limit: limit,
+          pool: pool,
+          cancellation: cancellation,
+          parallel: parallel,
+          bloom_cache: bloom_cache,
+          metrics: metrics,
+          snapshot_id: snapshot_id,
+        ).collect_batches
+      end
+
+      def append(
+        batches : Array(Arrow::RecordBatch),
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+        options : Arrow::Parquet::WriterOptions = Arrow::Parquet::WriterOptions.new,
+      ) : Int64
+        append_batches(batches, pool: pool, options: options)
       end
 
       def append_batches(
@@ -206,27 +277,9 @@ module Arrow
       private def merge_bound(current : String?, candidate : String, column_type : String, want_min : Bool) : String
         return candidate if current.nil?
         dt = Types.to_arrow_type(column_type)
-        cmp = case dt.kind
-              when .int8?, .int16?, .int32?, .int64?, .date32?, .timestamp?, .duration?
-                a = current.to_i64?
-                b = candidate.to_i64?
-                (a && b) ? (b <=> a) : (candidate <=> current)
-              when .uint8?, .uint16?, .uint32?, .uint64?
-                a = current.to_u64?
-                b = candidate.to_u64?
-                (a && b) ? (b <=> a) : (candidate <=> current)
-              when .float32?, .float64?
-                a = current.to_f64?
-                b = candidate.to_f64?
-                (a && b) ? (b <=> a) : (candidate <=> current)
-              when .boolean?
-                a = current.downcase == "true" ? 1 : 0
-                b = candidate.downcase == "true" ? 1 : 0
-                b <=> a
-              else
-                candidate <=> current
-              end
-        return current unless cmp
+        a = Arrow::Predicate.parse_partition_value(current, dt)
+        b = Arrow::Predicate.parse_partition_value(candidate, dt)
+        cmp = Arrow::Predicate.compare_values(b, a) || (candidate <=> current)
         if want_min
           cmp < 0 ? candidate : current
         else
@@ -642,7 +695,7 @@ module Arrow
       ) : Int64
         targets = file_paths.to_set
         delete_files_where(schema_name, table_name) do |df|
-          targets.includes?(df.path) || targets.includes?(File.basename(df.path))
+          targets.includes?(df.path) || targets.includes?(::File.basename(df.path))
         end
       end
 
