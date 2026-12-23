@@ -83,29 +83,35 @@ module Arrow
         limit : Int64? = nil,
       ) : ScanPlan
         snap_id = effective_snapshot_id
-        files, cols, stats_map, all_col_versions, dels_by_file = @catalog.snapshot_scan_plan_state(@table_id, snap_id)
+        has_preds = !predicates.empty?
+        pred_col_names = has_preds ? FilePruner.collect_predicate_columns(predicates) : nil
+        files, cols, stats_by_file, all_col_versions, dels_by_file = @catalog.snapshot_scan_plan_state(
+          @table_id,
+          snap_id,
+          need_stats: has_preds,
+          pred_col_names: pred_col_names,
+        )
         full_schema = Arrow::Schema.new(cols.map(&.to_arrow_field))
 
-        cols_by_name = {} of String => ColumnRecord
-        cols.each { |c| cols_by_name[c.column_name] = c }
-
-        kept = [] of DataFileRecord
-        pruned = 0
-        files.each do |df|
-          if !predicates.empty?
-            file_stats = {} of Int64 => FileColumnStats
-            cols.each do |c|
-              if st = stats_map[{df.data_file_id, c.column_id}]?
-                file_stats[c.column_id] = st
-              end
-            end
-            if FilePruner.can_prune?(df, cols_by_name, file_stats, predicates)
-              pruned += 1
-              next
-            end
-          end
-          kept << df
-        end
+        kept = if has_preds
+                 cols_by_name = Hash(String, ColumnRecord).new(initial_capacity: cols.size)
+                 cols.each { |c| cols_by_name[c.column_name] = c }
+                 empty_stats = {} of Int64 => FileColumnStats
+                 out_kept = Array(DataFileRecord).new(files.size)
+                 pruned = 0
+                 files.each do |df|
+                   file_stats = stats_by_file[df.data_file_id]? || empty_stats
+                   if FilePruner.can_prune?(df, cols_by_name, file_stats, predicates)
+                     pruned += 1
+                     next
+                   end
+                   out_kept << df
+                 end
+                 out_kept
+               else
+                 pruned = 0
+                 files
+               end
 
         ScanPlan.new(
           store: @catalog.data_store,
@@ -120,6 +126,7 @@ module Arrow
           projection: projection,
           predicates: predicates,
           limit: limit,
+          meta_cache: @catalog.parquet_meta_cache,
         )
       end
 
@@ -238,6 +245,7 @@ module Arrow
       getter data_store : ::ObjectStore
       getter data_prefix : String
       getter metadata_store : MetadataStore
+      getter parquet_meta_cache : ParquetMetaCache
 
       def initialize(
         @data_store : ::ObjectStore,
@@ -245,6 +253,7 @@ module Arrow
         @metadata_store : MetadataStore = MemoryMetadataStore.new,
       )
         @data_prefix = data_prefix.rstrip('/')
+        @parquet_meta_cache = ParquetMetaCache.new
       end
 
       # Convenience constructor backed by JSON-checkpointed `ObjectStoreMetadataStore`.
@@ -489,7 +498,9 @@ module Arrow
         end
 
         write_schema = batches.first?.try(&.schema) || Arrow::Schema.new(cols.map(&.to_arrow_field))
-        parquet_io = IO::Memory.new(65_536)
+        est_rows = batches.sum(&.row_count)
+        init_cap = Math.min(4_194_304, Math.max(65_536, est_rows * Math.max(1, write_schema.size) * 4))
+        parquet_io = IO::Memory.new(init_cap)
         Arrow::Parquet::Writer.write_batches(batches, write_schema, parquet_io, pool, options)
         parquet_bytes = parquet_io.to_slice
 
@@ -1003,25 +1014,42 @@ module Arrow
       protected def snapshot_scan_plan_state(
         table_id : Int64,
         snapshot_id : Int64,
-      ) : {Array(DataFileRecord), Array(ColumnRecord), Hash({Int64, Int64}, FileColumnStats), Array(ColumnRecord), Hash(Int64, Array(DeleteFileRecord))}
+        need_stats : Bool = true,
+        pred_col_names : Set(String)? = nil,
+      ) : {Array(DataFileRecord), Array(ColumnRecord), Hash(Int64, Hash(Int64, FileColumnStats)), Array(ColumnRecord), Hash(Int64, Array(DeleteFileRecord))}
         @metadata_store.read_state do |state|
           files = state.data_files.select { |f| f.table_id == table_id && f.visible_at?(snapshot_id) }.sort_by(&.file_order)
           cols = active_columns_for(state, table_id, snapshot_id)
           all_cols = state.columns.select { |c| c.table_id == table_id }
           file_ids = files.map(&.data_file_id).to_set
-          stats_map = {} of {Int64, Int64} => FileColumnStats
-          state.file_column_stats.each do |st|
-            if st.table_id == table_id && file_ids.includes?(st.data_file_id)
-              stats_map[{st.data_file_id, st.column_id}] = st
+          stats_by_file = Hash(Int64, Hash(Int64, FileColumnStats)).new
+          if need_stats && !file_ids.empty?
+            target_col_ids : Set(Int64)? = if pnames = pred_col_names
+              s = Set(Int64).new
+              cols.each { |c| s << c.column_id if pnames.includes?(c.column_name) }
+              s
+            else
+              nil
+            end
+            state.file_column_stats.each do |st|
+              next unless st.table_id == table_id
+              if tcids = target_col_ids
+                next unless tcids.includes?(st.column_id)
+              end
+              next unless file_ids.includes?(st.data_file_id)
+              per_file = stats_by_file[st.data_file_id]? || (stats_by_file[st.data_file_id] = Hash(Int64, FileColumnStats).new)
+              per_file[st.column_id] = st
             end
           end
-          dels_by_file = {} of Int64 => Array(DeleteFileRecord)
-          state.delete_files.each do |df|
-            if df.table_id == table_id && df.visible_at?(snapshot_id) && file_ids.includes?(df.data_file_id)
-              (dels_by_file[df.data_file_id] ||= [] of DeleteFileRecord) << df
+          dels_by_file = Hash(Int64, Array(DeleteFileRecord)).new
+          unless state.delete_files.empty?
+            state.delete_files.each do |df|
+              if df.table_id == table_id && df.visible_at?(snapshot_id) && file_ids.includes?(df.data_file_id)
+                (dels_by_file[df.data_file_id] ||= [] of DeleteFileRecord) << df
+              end
             end
           end
-          {files, cols, stats_map, all_cols, dels_by_file}
+          {files, cols, stats_by_file, all_cols, dels_by_file}
         end
       end
 

@@ -7,6 +7,22 @@ module Arrow
     module FilePruner
       extend self
 
+      def collect_predicate_columns(predicates : Enumerable(Arrow::Parquet::RowGroupPredicate)) : Set(String)
+        cols = Set(String).new
+        predicates.each { |p| collect_cols_rec(p, cols) }
+        cols
+      end
+
+      private def collect_cols_rec(pred : Arrow::Parquet::RowGroupPredicate, cols : Set(String)) : Nil
+        case pred.kind
+        when .and?, .or?
+          pred.left.try { |l| collect_cols_rec(l, cols) }
+          pred.right.try { |r| collect_cols_rec(r, cols) }
+        when .compare?, .in_list?
+          cols << pred.column unless pred.column.empty?
+        end
+      end
+
       def can_prune?(
         file : DataFileRecord,
         columns_by_name : Hash(String, ColumnRecord),
