@@ -49,6 +49,16 @@ module Arrow
     # and delegates Parquet file I/O, column-ID rename mapping, row-group &
     # Bloom-filter pruning, materialized positional deletes, and optional
     # order-preserving parallel execution to `Arrow::Dataset::ParquetScanPlan`.
+    #
+    # ```
+    # plan = tbl.plan_scan(
+    #   columns: ["id", "revenue"],
+    #   predicates: [Arrow::Predicate.gt("revenue", 100.0)],
+    # )
+    # puts plan.describe
+    # batches = plan.read_batches(pool: pool)
+    # batches.each(&.release)
+    # ```
     class ScanPlan
       include Arrow::Dataset::ScanPlan
 

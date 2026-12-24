@@ -1,10 +1,16 @@
 module Arrow
   module DuckLake
+    # Canonical file-pruning predicate alias (`Arrow::Predicate`).
     alias FilePredicate = Arrow::Predicate
 
     # File-level min/max and null-count predicate pruner using `FileColumnStats`
     # and `Arrow::Predicate` trees, delegating bounds and null evaluation to
     # `Arrow::Stats::Pruner`.
+    #
+    # ```
+    # preds = [Arrow::Predicate.gt("revenue", 100.0)]
+    # skipped = Arrow::DuckLake::FilePruner.can_prune?(data_file, cols_by_name, stats_by_col_id, preds)
+    # ```
     module FilePruner
       extend self
 

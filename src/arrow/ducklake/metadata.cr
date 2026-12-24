@@ -1,7 +1,8 @@
 module Arrow
   module DuckLake
-    # Normalized DuckLake metadata table records (DuckLake specification).
-
+    # Point-in-time catalog transaction record stored in `ducklake_snapshot`.
+    # Tracks monotonic `snapshot_id`, creation timestamp (`snapshot_time` in Unix
+    # epoch milliseconds), `schema_version`, and next catalog/file ID sequences.
     struct Snapshot
       include JSON::Serializable
 
@@ -21,6 +22,8 @@ module Arrow
       end
     end
 
+    # Namespace/schema definition record stored in `ducklake_schema`, valid
+    # across the half-open snapshot range `[begin_snapshot, end_snapshot)`.
     struct SchemaRecord
       include JSON::Serializable
 
@@ -46,6 +49,8 @@ module Arrow
       end
     end
 
+    # Logical table definition record stored in `ducklake_table`, scoped to a
+    # `schema_id` and valid across `[begin_snapshot, end_snapshot)`.
     struct TableRecord
       include JSON::Serializable
 
@@ -73,6 +78,9 @@ module Arrow
       end
     end
 
+    # Versioned column definition record stored in `ducklake_column`.
+    # Preserves a permanent `column_id` across renames so older Parquet files and
+    # `FileColumnStats` remain aligned across schema evolution.
     struct ColumnRecord
       include JSON::Serializable
 
@@ -108,6 +116,9 @@ module Arrow
       end
     end
 
+    # Registered Parquet data file record stored in `ducklake_data_file`, tracking
+    # table ownership, snapshot visibility `[begin_snapshot, end_snapshot)`, file
+    # ordering, row counts, byte size, and global `row_id_start`.
     struct DataFileRecord
       include JSON::Serializable
 
@@ -141,6 +152,9 @@ module Arrow
       end
     end
 
+    # Registered Parquet positional delete file record stored in
+    # `ducklake_delete_file`, linked to a specific `data_file_id` and valid across
+    # `[begin_snapshot, end_snapshot)`.
     struct DeleteFileRecord
       include JSON::Serializable
 
@@ -170,6 +184,9 @@ module Arrow
       end
     end
 
+    # Per-file, per-column statistics record stored in `ducklake_file_column_stats`
+    # (`value_count`, `null_count`, string-encoded `min_value` and `max_value`)
+    # keyed by permanent `column_id` for `FilePruner` predicate pruning.
     struct FileColumnStats
       include JSON::Serializable
 
@@ -657,6 +674,12 @@ module Arrow
     # JSON-checkpointed `ObjectStore`-backed DuckLake metadata store.
     # Persists all 7 normalized relational tables atomically to `metadata_path`
     # on every committed transaction and reloads cleanly across restarts.
+    #
+    # ```
+    # store = ObjectStore::MemoryObjectStore.new
+    # meta = Arrow::DuckLake::ObjectStoreMetadataStore.new(store, "warehouse/ducklake_metadata.json")
+    # catalog = Arrow::DuckLake::Catalog.new(store, "warehouse", meta)
+    # ```
     class ObjectStoreMetadataStore
       include MetadataStore
 

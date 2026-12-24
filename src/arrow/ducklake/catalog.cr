@@ -3,6 +3,15 @@ module Arrow
     # Arrow-native handle to a DuckLake table (at the latest snapshot or pinned to a
     # specific historical snapshot for time-travel queries). Implements
     # `Arrow::Dataset::WritableTable` and `Arrow::Dataset::VersionedTable`.
+    #
+    # ```
+    # tbl = catalog.table("analytics", "sales")
+    # snap1 = tbl.append([batch], pool: pool)
+    # tbl.rename_column("amount", "revenue")
+    # batches = tbl.read_batches(columns: ["id", "revenue"], predicates: [Arrow::Predicate.gt("revenue", 100.0)], pool: pool)
+    # batches.each(&.release)
+    # historical = tbl.at_snapshot(snap1)
+    # ```
     class Table
       include Arrow::Dataset::WritableTable
       include Arrow::Dataset::VersionedTable
@@ -46,23 +55,32 @@ module Arrow
         @catalog.delete_files_for_table(@table_id, effective_snapshot_id)
       end
 
+      # Returns a time-travel `Table` handle pinned to `snapshot_id`
+      # (`Arrow::Dataset::VersionedTable#at_snapshot`).
       def at_snapshot(snapshot_id : Int64) : Table
         @catalog.table_at_snapshot(@schema_name, @table_name, snapshot_id)
       end
 
+      # Returns a time-travel `Table` handle pinned to the latest snapshot at or
+      # before `timestamp_ms` (`Arrow::Dataset::VersionedTable#as_of`).
       def as_of(timestamp_ms : Int64) : Table
         @catalog.table_as_of(@schema_name, @table_name, timestamp_ms)
       end
 
+      # Returns chronological snapshot descriptors (`Arrow::Dataset::SnapshotInfo`)
+      # for snapshots where this table is visible (`Arrow::Dataset::VersionedTable#snapshot_history`).
       def snapshot_history : Array(Arrow::Dataset::SnapshotInfo)
         @catalog.snapshot_history_for_table(@table_id)
       end
 
+      # Reloads the underlying catalog metadata store (`Arrow::Dataset::VersionedTable#refresh`).
       def refresh : self
         @catalog.reload
         self
       end
 
+      # Aggregates table-level row counts, byte sizes, file counts, and column
+      # min/max/null bounds across all active data files at the effective snapshot.
       def statistics : TableStatistics
         snap_id = effective_snapshot_id
         files, cols, stats_map = @catalog.snapshot_scan_state(@table_id, snap_id)
@@ -98,6 +116,8 @@ module Arrow
         )
       end
 
+      # Builds a `ScanPlan` applying file-level min/max/null pruning (`FilePruner`),
+      # positional (`projection:`) or named (`columns:`) projection, and optional row `limit`.
       def plan_scan(
         projection : Array(Int32)? = nil,
         predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
@@ -171,6 +191,7 @@ module Arrow
         )
       end
 
+      # Alias for `#plan_scan`.
       def scan_plan(
         projection : Array(Int32)? = nil,
         predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
@@ -191,6 +212,7 @@ module Arrow
         )
       end
 
+      # Plans and immediately opens an `Arrow::BatchStream` over this table.
       def scan(
         projection : Array(Int32)? = nil,
         predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
@@ -220,6 +242,7 @@ module Arrow
         )
       end
 
+      # Alias for `#scan`.
       def open_stream(
         projection : Array(Int32)? = nil,
         predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
@@ -246,6 +269,8 @@ module Arrow
         )
       end
 
+      # Scans this table and materializes all matching `Arrow::RecordBatch`es.
+      # Caller owns and must call `#release` on each returned batch.
       def read_batches(
         projection : Array(Int32)? = nil,
         predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
@@ -272,6 +297,8 @@ module Arrow
         ).collect_batches
       end
 
+      # Appends `batches` to this table and returns the committed snapshot ID (`Int64`).
+      # Conforms to `Arrow::Dataset::WritableTable#append`.
       def append(
         batches : Array(Arrow::RecordBatch),
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -302,6 +329,8 @@ module Arrow
         @catalog.append_batches(@schema_name, @table_name, batches, pool, options)
       end
 
+      # Atomically replaces all active data and delete files of this table with
+      # `batches` and returns the committed snapshot ID (`Int64`).
       def overwrite(
         batches : Array(Arrow::RecordBatch),
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -319,6 +348,7 @@ module Arrow
         @catalog.overwrite_batches(@schema_name, @table_name, batches, pool, options)
       end
 
+      # Adds a new column to this table at a new snapshot and returns the snapshot ID.
       def add_column(
         name : String,
         data_type : Arrow::DataType,
@@ -329,16 +359,19 @@ module Arrow
         @catalog.add_column(@schema_name, @table_name, name, data_type, nullable: nullable, initial_default: initial_default)
       end
 
+      # Adds a new column from an `Arrow::Field` and returns the new snapshot ID.
       def add_column(field : Arrow::Field, initial_default : String? = nil) : Int64
         ensure_writable!
         @catalog.add_column(@schema_name, @table_name, field, initial_default: initial_default)
       end
 
+      # Renames `old_name` to `new_name` while preserving its permanent `column_id`.
       def rename_column(old_name : String, new_name : String) : Int64
         ensure_writable!
         @catalog.rename_column(@schema_name, @table_name, old_name, new_name)
       end
 
+      # Drops `column_name` at a new snapshot while keeping historical snapshots readable.
       def drop_column(column_name : String) : Int64
         ensure_writable!
         @catalog.drop_column(@schema_name, @table_name, column_name)
@@ -365,11 +398,19 @@ module Arrow
     end
 
     # **DuckLake Catalog** implementing the open DuckLake relational lakehouse
-    # metadata architecture with pluggable transactional `MetadataStore`,
-    # Parquet data and positional delete storage on any `::ObjectStore`, full ACID
-    # snapshot time-travel, column-ID-preserving schema evolution (`add_column`,
-    # `rename_column`, `drop_column`), file-level min/max statistics pruning,
-    # snapshot expiration, and Arrow metadata table readers.
+    # metadata architecture and `Arrow::Dataset::Catalog`, with pluggable
+    # transactional `MetadataStore`, Parquet data and positional delete storage
+    # on any `::ObjectStore`, full ACID snapshot time-travel, column-ID-preserving
+    # schema evolution (`add_column`, `rename_column`, `drop_column`), file-level
+    # min/max statistics pruning, snapshot expiration, and Arrow metadata table readers.
+    #
+    # ```
+    # catalog = Arrow::DuckLake::Catalog.open(store, "warehouse")
+    # catalog.create_schema("analytics")
+    # catalog.create_table("analytics", "sales", schema)
+    # tbl = catalog.open_table(["analytics"], "sales")
+    # snap_id = tbl.append([batch], pool: pool)
+    # ```
     class Catalog
       include Arrow::Dataset::Catalog
 
@@ -413,6 +454,8 @@ module Arrow
 
       # --- Schema CRUD ---
 
+      # Creates a new DuckLake schema in a new snapshot, raising `AlreadyExistsError`
+      # if a visible schema with `name` already exists.
       def create_schema(name : String) : SchemaRecord
         @metadata_store.transact do |state|
           cur = state.current_snapshot
@@ -441,6 +484,8 @@ module Arrow
         end
       end
 
+      # Drops `name` at a new snapshot. Raises `ConflictError` if the schema contains
+      # active tables unless `cascade: true` is passed.
       def drop_schema(name : String, cascade : Bool = false) : Int64
         @metadata_store.transact do |state|
           cur = state.current_snapshot
@@ -473,6 +518,7 @@ module Arrow
         end
       end
 
+      # Lists all visible `SchemaRecord`s at `snapshot_id` (default: latest snapshot).
       def list_schemas(snapshot_id : Int64? = nil) : Array(SchemaRecord)
         @metadata_store.read_state do |state|
           sid = snapshot_id || state.current_snapshot.snapshot_id
@@ -493,6 +539,8 @@ module Arrow
 
       # --- Table CRUD ---
 
+      # Creates a new DuckLake table with `schema` under `schema_name` in a new
+      # snapshot, assigning permanent `column_id`s to each column.
       def create_table(
         schema_name : String,
         table_name : String,
@@ -545,6 +593,8 @@ module Arrow
         end
       end
 
+      # Drops `schema_name.table_name` at a new snapshot while keeping historical
+      # snapshots readable for time-travel queries.
       def drop_table(schema_name : String, table_name : String) : Int64
         @metadata_store.transact do |state|
           cur = state.current_snapshot
@@ -565,6 +615,7 @@ module Arrow
         end
       end
 
+      # Lists all visible `TableRecord`s in `schema_name` at `snapshot_id` (default: latest).
       def list_tables(schema_name : String, snapshot_id : Int64? = nil) : Array(TableRecord)
         @metadata_store.read_state do |state|
           sid = snapshot_id || state.current_snapshot.snapshot_id
@@ -589,11 +640,14 @@ module Arrow
         end
       end
 
+      # Returns a live `Table` handle for `schema_name.table_name`, raising
+      # `NotFoundError` if the schema or table does not exist.
       def table(schema_name : String, table_name : String) : Table
         table?(schema_name, table_name) ||
           raise NotFoundError.new("DuckLake table #{schema_name}.#{table_name} not found")
       end
 
+      # Returns a time-travel `Table` handle pinned to `snapshot_id`.
       def table_at_snapshot(
         schema_name : String,
         table_name : String,
@@ -609,6 +663,8 @@ module Arrow
         end
       end
 
+      # Returns a time-travel `Table` handle pinned to the latest snapshot whose
+      # `snapshot_time` is `<= timestamp_ms` (Unix epoch milliseconds).
       def table_as_of(
         schema_name : String,
         table_name : String,
@@ -625,25 +681,30 @@ module Arrow
 
       # --- Arrow::Dataset::Catalog conformance ---
 
+      # Lists all visible schemas as single-element namespace arrays (`Arrow::Dataset::Catalog#list_namespaces`).
       def list_namespaces : Array(Array(String))
         schema_names.map { |name| [name] }
       end
 
+      # Lists table names in `namespace` (`Arrow::Dataset::Catalog#list_tables`).
       def list_tables(namespace : Array(String)) : Array(String)
         return [] of String if namespace.empty?
         table_names(namespace_to_schema(namespace))
       end
 
+      # Returns `true` if `name` exists in `namespace` (`Arrow::Dataset::Catalog#table_exists?`).
       def table_exists?(namespace : Array(String), name : String) : Bool
         return false if namespace.empty?
         !table?(namespace_to_schema(namespace), name).nil?
       end
 
+      # Opens `name` in `namespace` as a live `Table` (`Arrow::Dataset::Catalog#open_table`).
       def open_table(namespace : Array(String), name : String) : Table
         raise NotFoundError.new("DuckLake namespace cannot be empty") if namespace.empty?
         table(namespace_to_schema(namespace), name)
       end
 
+      # Drops `name` from `namespace` (`Arrow::Dataset::Catalog#drop_table`).
       def drop_table(namespace : Array(String), name : String) : Int64
         raise NotFoundError.new("DuckLake namespace cannot be empty") if namespace.empty?
         drop_table(namespace_to_schema(namespace), name)
@@ -964,6 +1025,8 @@ module Arrow
 
       # --- Schema Evolution (by permanent `column_id`) ---
 
+      # Appends a new column to `schema_name.table_name` at a new snapshot with a
+      # freshly assigned permanent `column_id`.
       def add_column(
         schema_name : String,
         table_name : String,
@@ -975,6 +1038,7 @@ module Arrow
         add_column(schema_name, table_name, Arrow::Field.new(name, data_type, nullable: nullable), initial_default: initial_default)
       end
 
+      # Appends a new column from an `Arrow::Field` to `schema_name.table_name` at a new snapshot.
       def add_column(
         schema_name : String,
         table_name : String,
@@ -1135,6 +1199,10 @@ module Arrow
         MetadataTables.schema_for(name)
       end
 
+      # Reads one of the 7 normalized DuckLake metadata tables (`ducklake_snapshot`,
+      # `ducklake_schema`, `ducklake_table`, `ducklake_column`, `ducklake_data_file`,
+      # `ducklake_delete_file`, `ducklake_file_column_stats`) as an `Arrow::RecordBatch`,
+      # or returns `nil` when empty. Caller owns and must `#release` the returned batch.
       def read_metadata_table(
         name : String,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
