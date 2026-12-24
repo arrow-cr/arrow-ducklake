@@ -14,10 +14,28 @@ module Arrow
     module FilePruner
       extend self
 
+      # Returns the set of column names referenced across all `predicates`.
+      #
+      # ```
+      # cols = Arrow::DuckLake::FilePruner.collect_predicate_columns([Arrow::Predicate.gt("amount", 10.0)])
+      # cols.includes?("amount") # => true
+      # ```
       def collect_predicate_columns(predicates : Enumerable(Arrow::Predicate)) : Set(String)
         Arrow::Predicate.collect_columns(predicates)
       end
 
+      # Returns `true` if `file` can be provably skipped for all `predicates` using
+      # per-file min/max and null-count bounds in `stats_by_col_id`.
+      #
+      # Columns added in snapshots newer than `file.begin_snapshot` without an
+      # `initial_default` are treated as all-NULL within `file`.
+      #
+      # ```
+      # preds = [Arrow::Predicate.gt("revenue", 1000.0)]
+      # if Arrow::DuckLake::FilePruner.can_prune?(data_file, cols_by_name, stats_by_col_id, preds)
+      #   puts "Skipping #{data_file.path}"
+      # end
+      # ```
       def can_prune?(
         file : DataFileRecord,
         columns_by_name : Hash(String, ColumnRecord),

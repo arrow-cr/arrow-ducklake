@@ -17,6 +17,8 @@ require "./arrow/ducklake/pruner"
 require "./arrow/ducklake/scan"
 require "./arrow/ducklake/catalog"
 
+# Top-level namespace for Apache Arrow Crystal shards, extended here with
+# `Arrow::DuckLake`.
 module Arrow
   # Pure-Crystal Arrow-native DuckLake lakehouse table format and catalog engine
   # built over `ObjectStore`, `Arrow::Parquet`, and `Arrow::Dataset`.
@@ -50,6 +52,7 @@ module Arrow
   # batches.each(&.release)
   # ```
   module DuckLake
+    # Semantic version of the `arrow-ducklake` shard.
     VERSION = "0.1.0"
   end
 end

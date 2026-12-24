@@ -3,9 +3,28 @@ module Arrow
     # Computes per-column `FileColumnStats` (`value_count`, `null_count`, `min_value`, `max_value`)
     # across columnar `Arrow::RecordBatch`es keyed by permanent DuckLake `column_id`,
     # delegating raw-pointer statistics scans to `Arrow::Stats::Collector`.
+    #
+    # ```
+    # rows, col_stats = Arrow::DuckLake::StatsCollector.collect(
+    #   data_file_id: 1_i64,
+    #   table_id: tbl.table_id,
+    #   columns: tbl.columns,
+    #   batches: [batch],
+    # )
+    # ```
     module StatsCollector
       extend self
 
+      # Scans `batches` for every column in `columns` and returns `{total_rows, stats}`
+      # where `stats` contains one `FileColumnStats` record per active column, keyed by
+      # permanent `ColumnRecord#column_id`.
+      #
+      # Columns omitted from a batch schema are counted as all-null for those rows.
+      #
+      # ```
+      # total_rows, stats = Arrow::DuckLake::StatsCollector.collect(1_i64, tbl.table_id, tbl.columns, [batch])
+      # stats.each { |st| puts "col #{st.column_id}: min=#{st.min_value} max=#{st.max_value}" }
+      # ```
       def collect(
         data_file_id : Int64,
         table_id : Int64,

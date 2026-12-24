@@ -1,6 +1,16 @@
 module Arrow
   module DuckLake
     # Base exception raised by DuckLake catalog and table operations.
+    #
+    # ```
+    # begin
+    #   catalog.table("analytics", "missing_table")
+    # rescue ex : Arrow::DuckLake::NotFoundError
+    #   puts "Missing object: #{ex.message}"
+    # rescue ex : Arrow::DuckLake::DuckLakeError
+    #   puts "DuckLake error: #{ex.message}"
+    # end
+    # ```
     class DuckLakeError < Arrow::Error
     end
 

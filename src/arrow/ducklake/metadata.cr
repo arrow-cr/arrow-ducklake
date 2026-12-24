@@ -3,15 +3,27 @@ module Arrow
     # Point-in-time catalog transaction record stored in `ducklake_snapshot`.
     # Tracks monotonic `snapshot_id`, creation timestamp (`snapshot_time` in Unix
     # epoch milliseconds), `schema_version`, and next catalog/file ID sequences.
+    #
+    # ```
+    # catalog.snapshots.each do |snap|
+    #   puts "snapshot=#{snap.snapshot_id} schema_v=#{snap.schema_version} at=#{snap.snapshot_time}"
+    # end
+    # ```
     struct Snapshot
       include JSON::Serializable
 
+      # Monotonically increasing snapshot identifier starting at `0`.
       getter snapshot_id : Int64
+      # Snapshot creation timestamp in Unix epoch milliseconds (UTC).
       getter snapshot_time : Int64
+      # Monotonically increasing schema version incremented on DDL changes.
       getter schema_version : Int64
+      # Next available catalog object ID (used for schemas, tables, and columns).
       getter next_catalog_id : Int64
+      # Next available file ID (used for data files and positional delete files).
       getter next_file_id : Int64
 
+      # Creates a `Snapshot` transaction record.
       def initialize(
         @snapshot_id : Int64,
         @snapshot_time : Int64,
@@ -24,16 +36,28 @@ module Arrow
 
     # Namespace/schema definition record stored in `ducklake_schema`, valid
     # across the half-open snapshot range `[begin_snapshot, end_snapshot)`.
+    #
+    # ```
+    # schema_rec = catalog.create_schema("analytics")
+    # schema_rec.visible_at?(catalog.current_snapshot_id) # => true
+    # ```
     struct SchemaRecord
       include JSON::Serializable
 
+      # Permanent numeric identifier of the schema.
       getter schema_id : Int64
+      # Unique UUID string identifying the schema.
       getter schema_uuid : String
+      # Snapshot ID at which this schema became visible (inclusive).
       getter begin_snapshot : Int64
+      # Snapshot ID at which this schema was dropped (exclusive), or `nil` if active.
       property end_snapshot : Int64?
+      # Logical schema name.
       getter schema_name : String
+      # Relative object-store directory path for tables in this schema.
       getter path : String
 
+      # Creates a `SchemaRecord` metadata entry.
       def initialize(
         @schema_id : Int64,
         @schema_uuid : String,
@@ -44,6 +68,7 @@ module Arrow
       )
       end
 
+      # Returns `true` if this schema is active at `snapshot_id`.
       def visible_at?(snapshot_id : Int64) : Bool
         @begin_snapshot <= snapshot_id && (@end_snapshot.nil? || @end_snapshot.not_nil! > snapshot_id)
       end
@@ -51,17 +76,30 @@ module Arrow
 
     # Logical table definition record stored in `ducklake_table`, scoped to a
     # `schema_id` and valid across `[begin_snapshot, end_snapshot)`.
+    #
+    # ```
+    # tbl_rec = catalog.create_table("analytics", "sales", schema)
+    # tbl_rec.table_name # => "sales"
+    # ```
     struct TableRecord
       include JSON::Serializable
 
+      # Permanent numeric identifier of the table.
       getter table_id : Int64
+      # Unique UUID string identifying the table.
       getter table_uuid : String
+      # Snapshot ID at which this table became visible (inclusive).
       getter begin_snapshot : Int64
+      # Snapshot ID at which this table was dropped (exclusive), or `nil` if active.
       property end_snapshot : Int64?
+      # Owning `SchemaRecord#schema_id`.
       getter schema_id : Int64
+      # Logical table name within its schema.
       getter table_name : String
+      # Relative object-store directory path for this table's Parquet files.
       getter path : String
 
+      # Creates a `TableRecord` metadata entry.
       def initialize(
         @table_id : Int64,
         @table_uuid : String,
@@ -73,6 +111,7 @@ module Arrow
       )
       end
 
+      # Returns `true` if this table is active at `snapshot_id`.
       def visible_at?(snapshot_id : Int64) : Bool
         @begin_snapshot <= snapshot_id && (@end_snapshot.nil? || @end_snapshot.not_nil! > snapshot_id)
       end
@@ -81,19 +120,35 @@ module Arrow
     # Versioned column definition record stored in `ducklake_column`.
     # Preserves a permanent `column_id` across renames so older Parquet files and
     # `FileColumnStats` remain aligned across schema evolution.
+    #
+    # ```
+    # tbl.columns.each do |col|
+    #   puts "#{col.column_id}: #{col.column_name} (#{col.column_type})"
+    # end
+    # ```
     struct ColumnRecord
       include JSON::Serializable
 
+      # Permanent column identifier preserved across renames.
       getter column_id : Int64
+      # Snapshot ID at which this column version became active (inclusive).
       getter begin_snapshot : Int64
+      # Snapshot ID at which this column version was renamed or dropped (exclusive), or `nil` if active.
       property end_snapshot : Int64?
+      # Owning `TableRecord#table_id`.
       getter table_id : Int64
+      # Zero-based ordinal position of the column within the table schema.
       getter column_order : Int32
+      # Logical column name at this version.
       getter column_name : String
+      # DuckLake SQL type name (see `Types`).
       getter column_type : String
+      # Whether the column permits null values.
       getter? nullable : Bool
+      # Optional string-encoded default value for rows written before this column existed.
       getter initial_default : String?
 
+      # Creates a versioned `ColumnRecord` metadata entry.
       def initialize(
         @column_id : Int64,
         @begin_snapshot : Int64,
@@ -107,10 +162,12 @@ module Arrow
       )
       end
 
+      # Returns `true` if this column version is active at `snapshot_id`.
       def visible_at?(snapshot_id : Int64) : Bool
         @begin_snapshot <= snapshot_id && (@end_snapshot.nil? || @end_snapshot.not_nil! > snapshot_id)
       end
 
+      # Converts this column definition into an `Arrow::Field` using `Types.to_arrow_type`.
       def to_arrow_field : Arrow::Field
         Arrow::Field.new(@column_name, Types.to_arrow_type(@column_type), nullable: @nullable)
       end
@@ -119,20 +176,37 @@ module Arrow
     # Registered Parquet data file record stored in `ducklake_data_file`, tracking
     # table ownership, snapshot visibility `[begin_snapshot, end_snapshot)`, file
     # ordering, row counts, byte size, and global `row_id_start`.
+    #
+    # ```
+    # tbl.data_files.each do |df|
+    #   puts "#{df.path}: #{df.record_count} rows (#{df.file_size_bytes} bytes)"
+    # end
+    # ```
     struct DataFileRecord
       include JSON::Serializable
 
+      # Unique numeric identifier of the data file.
       getter data_file_id : Int64
+      # Owning `TableRecord#table_id`.
       getter table_id : Int64
+      # Snapshot ID at which this data file was added (inclusive).
       getter begin_snapshot : Int64
+      # Snapshot ID at which this data file was removed/overwritten (exclusive), or `nil` if active.
       property end_snapshot : Int64?
+      # Deterministic scan order index assigned when the file was committed.
       getter file_order : Int64
+      # Object-store path of the Parquet data file.
       getter path : String
+      # Storage file format identifier (defaults to `"PARQUET"`).
       getter file_format : String
+      # Number of rows stored in the data file (before positional deletes).
       getter record_count : Int64
+      # Encoded file size in bytes in the backing `ObjectStore`.
       getter file_size_bytes : Int64
+      # Starting global row ID offset for rows in this data file.
       getter row_id_start : Int64
 
+      # Creates a `DataFileRecord` metadata entry.
       def initialize(
         @data_file_id : Int64,
         @table_id : Int64,
@@ -147,6 +221,7 @@ module Arrow
       )
       end
 
+      # Returns `true` if this data file is active at `snapshot_id`.
       def visible_at?(snapshot_id : Int64) : Bool
         @begin_snapshot <= snapshot_id && (@end_snapshot.nil? || @end_snapshot.not_nil! > snapshot_id)
       end
@@ -155,18 +230,33 @@ module Arrow
     # Registered Parquet positional delete file record stored in
     # `ducklake_delete_file`, linked to a specific `data_file_id` and valid across
     # `[begin_snapshot, end_snapshot)`.
+    #
+    # ```
+    # tbl.delete_files.each do |del|
+    #   puts "delete file #{del.path} removes #{del.delete_count} rows from file #{del.data_file_id}"
+    # end
+    # ```
     struct DeleteFileRecord
       include JSON::Serializable
 
+      # Unique numeric identifier of the positional delete file.
       getter delete_file_id : Int64
+      # Owning `TableRecord#table_id`.
       getter table_id : Int64
+      # Snapshot ID at which this delete file took effect (inclusive).
       getter begin_snapshot : Int64
+      # Snapshot ID at which this delete file was superseded (exclusive), or `nil` if active.
       property end_snapshot : Int64?
+      # Target `DataFileRecord#data_file_id` whose rows are masked by this delete file.
       getter data_file_id : Int64
+      # Object-store path of the Parquet positional delete file.
       getter path : String
+      # Number of deleted row positions recorded in this file.
       getter delete_count : Int64
+      # Encoded file size in bytes in the backing `ObjectStore`.
       getter file_size_bytes : Int64
 
+      # Creates a `DeleteFileRecord` metadata entry.
       def initialize(
         @delete_file_id : Int64,
         @table_id : Int64,
@@ -179,6 +269,7 @@ module Arrow
       )
       end
 
+      # Returns `true` if this positional delete file is active at `snapshot_id`.
       def visible_at?(snapshot_id : Int64) : Bool
         @begin_snapshot <= snapshot_id && (@end_snapshot.nil? || @end_snapshot.not_nil! > snapshot_id)
       end
@@ -187,17 +278,37 @@ module Arrow
     # Per-file, per-column statistics record stored in `ducklake_file_column_stats`
     # (`value_count`, `null_count`, string-encoded `min_value` and `max_value`)
     # keyed by permanent `column_id` for `FilePruner` predicate pruning.
+    #
+    # ```
+    # stat = Arrow::DuckLake::FileColumnStats.new(
+    #   data_file_id: 1_i64,
+    #   table_id: 2_i64,
+    #   column_id: 3_i64,
+    #   value_count: 100_i64,
+    #   null_count: 0_i64,
+    #   min_value: "10.0",
+    #   max_value: "250.0",
+    # )
+    # ```
     struct FileColumnStats
       include JSON::Serializable
 
+      # Associated `DataFileRecord#data_file_id`.
       getter data_file_id : Int64
+      # Owning `TableRecord#table_id`.
       getter table_id : Int64
+      # Permanent `ColumnRecord#column_id` these bounds describe.
       getter column_id : Int64
+      # Total number of values (including nulls) scanned for this column in the file.
       getter value_count : Int64
+      # Number of null values for this column in the file.
       getter null_count : Int64
+      # String-encoded minimum non-null value, or `nil` if all values are null or incomparable.
       getter min_value : String?
+      # String-encoded maximum non-null value, or `nil` if all values are null or incomparable.
       getter max_value : String?
 
+      # Creates a `FileColumnStats` record for one column of a data file.
       def initialize(
         @data_file_id : Int64,
         @table_id : Int64,
@@ -211,17 +322,32 @@ module Arrow
     end
 
     # Complete relational state of a DuckLake catalog across all 7 normalized metadata tables.
+    #
+    # ```
+    # state = Arrow::DuckLake::MetadataState.new
+    # state.current_snapshot.snapshot_id # => 0_i64
+    # restored = Arrow::DuckLake::MetadataState.from_json_bytes(state.to_json.to_slice)
+    # ```
     class MetadataState
       include JSON::Serializable
 
+      # Ordered list of committed catalog `Snapshot`s.
       property snapshots : Array(Snapshot)
+      # All schema versions (`ducklake_schema`).
       property schemas : Array(SchemaRecord)
+      # All table versions (`ducklake_table`).
       property tables : Array(TableRecord)
+      # All column versions (`ducklake_column`).
       property columns : Array(ColumnRecord)
+      # All registered data files (`ducklake_data_file`).
       property data_files : Array(DataFileRecord)
+      # All registered positional delete files (`ducklake_delete_file`).
       property delete_files : Array(DeleteFileRecord)
+      # All per-file column statistics (`ducklake_file_column_stats`).
       property file_column_stats : Array(FileColumnStats)
 
+      # Creates a `MetadataState` initialized with snapshot `0` and empty metadata tables
+      # by default.
       def initialize(
         @snapshots : Array(Snapshot) = [
           Snapshot.new(
@@ -241,6 +367,7 @@ module Arrow
       )
       end
 
+      # Returns the latest committed `Snapshot`.
       def current_snapshot : Snapshot
         @snapshots.last
       end
@@ -612,6 +739,8 @@ module Arrow
         ni < 0 ? {nil, i} : {out, ni}
       end
 
+      # Returns an isolated copy of this `MetadataState` with duplicated table arrays
+      # so speculative transaction mutations can be rolled back cleanly on error.
       def deep_copy : MetadataState
         MetadataState.new(
           snapshots: @snapshots.dup,
@@ -626,15 +755,30 @@ module Arrow
     end
 
     # Pluggable transactional metadata backend for `Arrow::DuckLake::Catalog`.
+    #
+    # Implementations synchronize reads and writes via `#read_lock_mutex` and supply
+    # `#current_state_unlocked` / `#commit_state_unlocked`. Built-in implementations
+    # include `MemoryMetadataStore` and `ObjectStoreMetadataStore`.
+    #
+    # ```
+    # meta = Arrow::DuckLake::MemoryMetadataStore.new
+    # snap_id = meta.read_state(&.current_snapshot.snapshot_id)
+    # ```
     module MetadataStore
+      # Returns the `Sync::RWLock` guarding concurrent reads and transactions.
       abstract def read_lock_mutex : Sync::RWLock
+      # Returns the current committed `MetadataState` (caller must hold `#read_lock_mutex`).
       abstract def current_state_unlocked : MetadataState
+      # Persists and activates `state` as the new committed state (caller must hold write lock).
       abstract def commit_state_unlocked(state : MetadataState) : Nil
 
+      # Executes the block under a shared read lock, yielding the current `MetadataState`.
       def read_state(&)
         read_lock_mutex.read { yield current_state_unlocked }
       end
 
+      # Executes the block under an exclusive write lock on a `MetadataState#deep_copy`,
+      # committing the modified copy only if the block completes without raising.
       def transact(&)
         read_lock_mutex.write do
           working = current_state_unlocked.deep_copy
@@ -644,28 +788,39 @@ module Arrow
         end
       end
 
+      # Refreshes cached metadata from durable storage, if backed by an external store.
       def reload : Nil
       end
     end
 
     # Thread-safe in-memory DuckLake metadata store with atomic rollback on exception.
+    #
+    # ```
+    # store = ObjectStore::MemoryObjectStore.new
+    # meta = Arrow::DuckLake::MemoryMetadataStore.new
+    # catalog = Arrow::DuckLake::Catalog.new(store, "warehouse", meta)
+    # ```
     class MemoryMetadataStore
       include MetadataStore
 
       @mutex = Sync::RWLock.new
       @state : MetadataState
 
+      # Creates an in-memory metadata store initialized with `state`.
       def initialize(@state : MetadataState = MetadataState.new)
       end
 
+      # Returns the internal `Sync::RWLock` synchronizing reads and writes.
       def read_lock_mutex : Sync::RWLock
         @mutex
       end
 
+      # Returns the in-memory `MetadataState` (caller must hold `#read_lock_mutex`).
       def current_state_unlocked : MetadataState
         @state
       end
 
+      # Atomically swaps the committed in-memory `MetadataState` (caller must hold write lock).
       def commit_state_unlocked(state : MetadataState) : Nil
         @state = state
       end
@@ -683,12 +838,15 @@ module Arrow
     class ObjectStoreMetadataStore
       include MetadataStore
 
+      # Backing `ObjectStore` storing the serialized metadata JSON checkpoint.
       getter store : ::ObjectStore
+      # Object-store path of the JSON metadata file.
       getter metadata_path : String
 
       @mutex = Sync::RWLock.new
       @state : MetadataState
 
+      # Opens or initializes a JSON metadata checkpoint at `metadata_path` in `store`.
       def initialize(
         @store : ::ObjectStore,
         @metadata_path : String = "ducklake_metadata.json",
@@ -696,20 +854,24 @@ module Arrow
         @state = load_or_init(@store, @metadata_path)
       end
 
+      # Returns the internal `Sync::RWLock` synchronizing reads and writes.
       def read_lock_mutex : Sync::RWLock
         @mutex
       end
 
+      # Returns the currently loaded `MetadataState` (caller must hold `#read_lock_mutex`).
       def current_state_unlocked : MetadataState
         @state
       end
 
+      # Serializes `state` to JSON, writes it to `#metadata_path`, and updates the in-memory copy.
       def commit_state_unlocked(state : MetadataState) : Nil
         json = String.build(4096) { |io| state.to_json(io) }
         @store.put(@metadata_path, json.to_slice)
         @state = state
       end
 
+      # Reloads the metadata state from `#metadata_path` in `#store` under a write lock.
       def reload : Nil
         @mutex.write do
           @state = load_or_init(@store, @metadata_path)
@@ -736,9 +898,20 @@ module Arrow
     # - `ducklake_data_file`
     # - `ducklake_delete_file`
     # - `ducklake_file_column_stats`
+    #
+    # ```
+    # if batch = Arrow::DuckLake::MetadataTables.read_batch(catalog.metadata_store, "ducklake_snapshot", pool: pool)
+    #   begin
+    #     puts "snapshots: #{batch.row_count}"
+    #   ensure
+    #     batch.release
+    #   end
+    # end
+    # ```
     module MetadataTables
       extend self
 
+      # Names of all 7 normalized DuckLake system metadata tables.
       TABLE_NAMES = [
         "ducklake_snapshot",
         "ducklake_schema",
@@ -749,6 +922,8 @@ module Arrow
         "ducklake_file_column_stats",
       ]
 
+      # Returns the `Arrow::Schema` for the named DuckLake metadata table (case-insensitive).
+      # Raises `NotFoundError` if `name` is not one of `TABLE_NAMES`.
       def schema_for(name : String) : Arrow::Schema
         case name.downcase
         when "ducklake_snapshot"          then snapshot_schema
@@ -763,6 +938,16 @@ module Arrow
         end
       end
 
+      # Materializes all rows of the named DuckLake metadata table from `metadata_store`
+      # as an `Arrow::RecordBatch`, or returns `nil` when the table is empty.
+      # Caller owns and must call `#release` on the returned batch.
+      #
+      # ```
+      # if batch = Arrow::DuckLake::MetadataTables.read_batch(catalog.metadata_store, "ducklake_table", pool: pool)
+      #   puts batch.row_count
+      #   batch.release
+      # end
+      # ```
       def read_batch(
         metadata_store : MetadataStore,
         name : String,
@@ -875,6 +1060,7 @@ module Arrow
         end
       end
 
+      # Returns the `Arrow::Schema` for `ducklake_snapshot`.
       def snapshot_schema : Arrow::Schema
         Arrow::Schema.new([
           Arrow::Field.new("snapshot_id", Arrow::DataType.int64, nullable: false),
@@ -885,6 +1071,7 @@ module Arrow
         ])
       end
 
+      # Returns the `Arrow::Schema` for `ducklake_schema`.
       def schema_schema : Arrow::Schema
         Arrow::Schema.new([
           Arrow::Field.new("schema_id", Arrow::DataType.int64, nullable: false),
@@ -896,6 +1083,7 @@ module Arrow
         ])
       end
 
+      # Returns the `Arrow::Schema` for `ducklake_table`.
       def table_schema : Arrow::Schema
         Arrow::Schema.new([
           Arrow::Field.new("table_id", Arrow::DataType.int64, nullable: false),
@@ -908,6 +1096,7 @@ module Arrow
         ])
       end
 
+      # Returns the `Arrow::Schema` for `ducklake_column`.
       def column_schema : Arrow::Schema
         Arrow::Schema.new([
           Arrow::Field.new("column_id", Arrow::DataType.int64, nullable: false),
@@ -922,6 +1111,7 @@ module Arrow
         ])
       end
 
+      # Returns the `Arrow::Schema` for `ducklake_data_file`.
       def data_file_schema : Arrow::Schema
         Arrow::Schema.new([
           Arrow::Field.new("data_file_id", Arrow::DataType.int64, nullable: false),
@@ -937,6 +1127,7 @@ module Arrow
         ])
       end
 
+      # Returns the `Arrow::Schema` for `ducklake_delete_file`.
       def delete_file_schema : Arrow::Schema
         Arrow::Schema.new([
           Arrow::Field.new("delete_file_id", Arrow::DataType.int64, nullable: false),
@@ -950,6 +1141,7 @@ module Arrow
         ])
       end
 
+      # Returns the `Arrow::Schema` for `ducklake_file_column_stats`.
       def file_column_stats_schema : Arrow::Schema
         Arrow::Schema.new([
           Arrow::Field.new("data_file_id", Arrow::DataType.int64, nullable: false),

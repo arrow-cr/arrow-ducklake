@@ -16,12 +16,19 @@ module Arrow
       include Arrow::Dataset::WritableTable
       include Arrow::Dataset::VersionedTable
 
+      # Owning `Catalog` managing metadata and object-store access.
       getter catalog : Catalog
+      # Name of the DuckLake schema containing this table.
       getter schema_name : String
+      # Logical name of this table.
       getter table_name : String
+      # Permanent numeric `TableRecord#table_id`.
       getter table_id : Int64
+      # Historical snapshot ID if this handle is pinned for time-travel, or `nil` for live queries.
       getter pinned_snapshot_id : Int64?
 
+      # Creates a `Table` handle bound to `catalog` for `schema_name.table_name`.
+      # Typically obtained via `Catalog#table`, `Catalog#table_at_snapshot`, or `Catalog#table_as_of`.
       def initialize(
         @catalog : Catalog,
         @schema_name : String,
@@ -31,32 +38,44 @@ module Arrow
       )
       end
 
+      # Returns `#pinned_snapshot_id` when pinned, or the catalog's latest snapshot ID.
       def effective_snapshot_id : Int64
         @pinned_snapshot_id || @catalog.current_snapshot_id
       end
 
+      # Returns the effective snapshot ID (`Arrow::Dataset::VersionedTable#current_snapshot_id`).
       def current_snapshot_id : Int64?
         effective_snapshot_id
       end
 
+      # Returns the active `ColumnRecord`s at `#effective_snapshot_id`, ordered by `column_order`.
       def columns : Array(ColumnRecord)
         @catalog.columns_for_table(@table_id, effective_snapshot_id)
       end
 
+      # Returns the Arrow `Arrow::Schema` of this table at `#effective_snapshot_id`.
       def schema : Arrow::Schema
         Arrow::Schema.new(columns.map(&.to_arrow_field))
       end
 
+      # Returns active `DataFileRecord`s at `#effective_snapshot_id`, ordered by `file_order`.
       def data_files : Array(DataFileRecord)
         @catalog.data_files_for_table(@table_id, effective_snapshot_id)
       end
 
+      # Returns active positional `DeleteFileRecord`s at `#effective_snapshot_id`.
       def delete_files : Array(DeleteFileRecord)
         @catalog.delete_files_for_table(@table_id, effective_snapshot_id)
       end
 
       # Returns a time-travel `Table` handle pinned to `snapshot_id`
       # (`Arrow::Dataset::VersionedTable#at_snapshot`).
+      #
+      # ```
+      # historical = tbl.at_snapshot(snap1)
+      # batches = historical.read_batches(pool: pool)
+      # batches.each(&.release)
+      # ```
       def at_snapshot(snapshot_id : Int64) : Table
         @catalog.table_at_snapshot(@schema_name, @table_name, snapshot_id)
       end
@@ -118,6 +137,11 @@ module Arrow
 
       # Builds a `ScanPlan` applying file-level min/max/null pruning (`FilePruner`),
       # positional (`projection:`) or named (`columns:`) projection, and optional row `limit`.
+      #
+      # ```
+      # plan = tbl.plan_scan(columns: ["id", "amount"], predicates: [Arrow::Predicate.gt("amount", 50.0)], limit: 100_i64)
+      # puts "reading #{plan.file_count} files (pruned #{plan.pruned_files})"
+      # ```
       def plan_scan(
         projection : Array(Int32)? = nil,
         predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
@@ -271,6 +295,11 @@ module Arrow
 
       # Scans this table and materializes all matching `Arrow::RecordBatch`es.
       # Caller owns and must call `#release` on each returned batch.
+      #
+      # ```
+      # batches = tbl.read_batches(columns: ["id"], predicates: [Arrow::Predicate.eq("id", 42_i64)], pool: pool)
+      # batches.each(&.release)
+      # ```
       def read_batches(
         projection : Array(Int32)? = nil,
         predicates : Array(Arrow::Predicate) = [] of Arrow::Predicate,
@@ -299,6 +328,10 @@ module Arrow
 
       # Appends `batches` to this table and returns the committed snapshot ID (`Int64`).
       # Conforms to `Arrow::Dataset::WritableTable#append`.
+      #
+      # ```
+      # snap_id = tbl.append([batch], pool: pool)
+      # ```
       def append(
         batches : Array(Arrow::RecordBatch),
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -307,6 +340,8 @@ module Arrow
         append_batches(batches, pool: pool, options: options)
       end
 
+      # Streams batches from `stream` into this table and returns the committed snapshot ID (`Int64`).
+      # Closes `stream` if this handle is pinned to a historical snapshot and cannot be mutated.
       def append_stream(
         stream : Arrow::BatchStream,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -320,6 +355,8 @@ module Arrow
         super
       end
 
+      # Writes `batches` to a new Parquet data file and atomically commits a new snapshot.
+      # Raises `DuckLakeError` if called on a time-travel pinned table handle.
       def append_batches(
         batches : Array(Arrow::RecordBatch),
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -331,6 +368,10 @@ module Arrow
 
       # Atomically replaces all active data and delete files of this table with
       # `batches` and returns the committed snapshot ID (`Int64`).
+      #
+      # ```
+      # snap_id = tbl.overwrite([replacement_batch], pool: pool)
+      # ```
       def overwrite(
         batches : Array(Arrow::RecordBatch),
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -339,6 +380,9 @@ module Arrow
         overwrite_batches(batches, pool: pool, options: options)
       end
 
+      # Atomically replaces all active data and delete files of this table with
+      # `batches` in a single new snapshot while keeping prior snapshots readable.
+      # Raises `DuckLakeError` if called on a time-travel pinned table handle.
       def overwrite_batches(
         batches : Array(Arrow::RecordBatch),
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -414,11 +458,22 @@ module Arrow
     class Catalog
       include Arrow::Dataset::Catalog
 
+      # Backing `ObjectStore` used to store Parquet data and positional delete files.
       getter data_store : ::ObjectStore
+      # Normalized root prefix under `#data_store` for table data and delete files.
       getter data_prefix : String
+      # Transactional `MetadataStore` backing all 7 DuckLake metadata tables.
       getter metadata_store : MetadataStore
+      # Shared `ParquetMetaCache` reused across scans issued from this catalog.
       getter parquet_meta_cache : ParquetMetaCache
 
+      # Creates a `Catalog` storing Parquet files under `data_prefix` in `data_store`
+      # and managing metadata via `metadata_store` (defaults to `MemoryMetadataStore`).
+      #
+      # ```
+      # store = ObjectStore::MemoryObjectStore.new
+      # catalog = Arrow::DuckLake::Catalog.new(store, "warehouse")
+      # ```
       def initialize(
         @data_store : ::ObjectStore,
         data_prefix : String = "ducklake",
@@ -429,6 +484,11 @@ module Arrow
       end
 
       # Convenience constructor backed by JSON-checkpointed `ObjectStoreMetadataStore`.
+      #
+      # ```
+      # store = ObjectStore::MemoryObjectStore.new
+      # catalog = Arrow::DuckLake::Catalog.open(store, "warehouse")
+      # ```
       def self.open(
         store : ::ObjectStore,
         data_prefix : String = "ducklake",
@@ -440,14 +500,17 @@ module Arrow
         new(store, clean, meta_store)
       end
 
+      # Returns the latest committed snapshot ID in this catalog.
       def current_snapshot_id : Int64
         @metadata_store.read_state(&.current_snapshot.snapshot_id)
       end
 
+      # Returns a copy of all committed `Snapshot` records in chronological order.
       def snapshots : Array(Snapshot)
         @metadata_store.read_state(&.snapshots.dup)
       end
 
+      # Reloads metadata from the underlying `#metadata_store`.
       def reload : Nil
         @metadata_store.reload
       end
@@ -526,10 +589,12 @@ module Arrow
         end
       end
 
+      # Lists the names of all visible schemas at `snapshot_id` (default: latest snapshot).
       def schema_names(snapshot_id : Int64? = nil) : Array(String)
         list_schemas(snapshot_id).map(&.schema_name)
       end
 
+      # Returns the visible `SchemaRecord` named `name` at `snapshot_id`, or `nil` if absent.
       def schema?(name : String, snapshot_id : Int64? = nil) : SchemaRecord?
         @metadata_store.read_state do |state|
           sid = snapshot_id || state.current_snapshot.snapshot_id
@@ -625,10 +690,12 @@ module Arrow
         end
       end
 
+      # Lists the names of all visible tables in `schema_name` at `snapshot_id` (default: latest).
       def table_names(schema_name : String, snapshot_id : Int64? = nil) : Array(String)
         list_tables(schema_name, snapshot_id).map(&.table_name)
       end
 
+      # Returns a live `Table` handle for `schema_name.table_name`, or `nil` if not found.
       def table?(schema_name : String, table_name : String) : Table?
         @metadata_store.read_state do |state|
           sid = state.current_snapshot.snapshot_id
@@ -861,8 +928,9 @@ module Arrow
         end
       end
 
-      # Marks matching active data files as deleted (`end_snapshot = new_snap_id`)
-      # while preserving historical snapshots intact for time-travel queries.
+      # Marks active data files whose `data_file_id` is in `file_ids` as deleted
+      # (`end_snapshot = new_snap_id`) while preserving historical snapshots intact
+      # for time-travel queries.
       def delete_files(
         schema_name : String,
         table_name : String,
@@ -872,6 +940,8 @@ module Arrow
         delete_files_where(schema_name, table_name) { |df| targets.includes?(df.data_file_id) }
       end
 
+      # Marks active data files whose full path or basename matches an entry in
+      # `file_paths` as deleted (`end_snapshot = new_snap_id`) in a new snapshot.
       def delete_files(
         schema_name : String,
         table_name : String,
@@ -921,6 +991,11 @@ module Arrow
 
       # Writes a Parquet positional delete file (`file_path : VARCHAR`, `pos : BIGINT`)
       # for `data_file_id` into `@data_store` and atomically commits its `DeleteFileRecord`.
+      #
+      # ```
+      # file_id = tbl.data_files.first.data_file_id
+      # snap_id = catalog.write_delete_file("analytics", "sales", file_id, [0_i64, 2_i64], pool: pool)
+      # ```
       def write_delete_file(
         schema_name : String,
         table_name : String,
@@ -961,6 +1036,10 @@ module Arrow
       # Expires snapshots strictly older than `older_than_snapshot_id` (always retaining
       # the latest snapshot), compacting superseded metadata rows and optionally deleting
       # orphaned data/delete files from `@data_store`. Returns count of expired snapshots.
+      #
+      # ```
+      # expired = catalog.expire_snapshots(catalog.current_snapshot_id, delete_orphan_files: true)
+      # ```
       def expire_snapshots(
         older_than_snapshot_id : Int64,
         delete_orphan_files : Bool = false,
@@ -1082,6 +1161,10 @@ module Arrow
 
       # Renames a column while preserving its permanent `column_id` so historical
       # Parquet files and `FileColumnStats` remain valid.
+      #
+      # ```
+      # snap_id = catalog.rename_column("analytics", "sales", "amount", "revenue")
+      # ```
       def rename_column(
         schema_name : String,
         table_name : String,
@@ -1169,6 +1252,8 @@ module Arrow
 
       # --- Inspection & Metadata Tables ---
 
+      # Returns active `DataFileRecord`s for `schema_name.table_name` at `snapshot_id`
+      # (default: latest snapshot), ordered by `file_order`.
       def active_data_files(
         schema_name : String,
         table_name : String,
@@ -1182,6 +1267,8 @@ module Arrow
         end
       end
 
+      # Returns active positional `DeleteFileRecord`s for `schema_name.table_name`
+      # at `snapshot_id` (default: latest snapshot).
       def active_delete_files(
         schema_name : String,
         table_name : String,
@@ -1195,6 +1282,8 @@ module Arrow
         end
       end
 
+      # Returns the `Arrow::Schema` of the named DuckLake system metadata table
+      # (see `MetadataTables::TABLE_NAMES`).
       def metadata_table_schema(name : String) : Arrow::Schema
         MetadataTables.schema_for(name)
       end
@@ -1203,6 +1292,13 @@ module Arrow
       # `ducklake_schema`, `ducklake_table`, `ducklake_column`, `ducklake_data_file`,
       # `ducklake_delete_file`, `ducklake_file_column_stats`) as an `Arrow::RecordBatch`,
       # or returns `nil` when empty. Caller owns and must `#release` the returned batch.
+      #
+      # ```
+      # if batch = catalog.read_metadata_table("ducklake_data_file", pool: pool)
+      #   puts batch.row_count
+      #   batch.release
+      # end
+      # ```
       def read_metadata_table(
         name : String,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -1210,6 +1306,7 @@ module Arrow
         MetadataTables.read_batch(@metadata_store, name, pool)
       end
 
+      # :nodoc:
       protected def snapshot_history_for_table(table_id : Int64) : Array(Arrow::Dataset::SnapshotInfo)
         @metadata_store.read_state do |state|
           tbl_records = state.tables.select { |t| t.table_id == table_id }
@@ -1234,22 +1331,26 @@ module Arrow
         end
       end
 
+      # :nodoc:
       protected def columns_for_table(table_id : Int64, snapshot_id : Int64) : Array(ColumnRecord)
         @metadata_store.read_state { |state| active_columns_for(state, table_id, snapshot_id) }
       end
 
+      # :nodoc:
       protected def data_files_for_table(table_id : Int64, snapshot_id : Int64) : Array(DataFileRecord)
         @metadata_store.read_state do |state|
           state.data_files.select { |f| f.table_id == table_id && f.visible_at?(snapshot_id) }.sort_by(&.file_order)
         end
       end
 
+      # :nodoc:
       protected def delete_files_for_table(table_id : Int64, snapshot_id : Int64) : Array(DeleteFileRecord)
         @metadata_store.read_state do |state|
           state.delete_files.select { |f| f.table_id == table_id && f.visible_at?(snapshot_id) }
         end
       end
 
+      # :nodoc:
       protected def snapshot_scan_state(
         table_id : Int64,
         snapshot_id : Int64,
@@ -1268,6 +1369,7 @@ module Arrow
         end
       end
 
+      # :nodoc:
       protected def snapshot_scan_plan_state(
         table_id : Int64,
         snapshot_id : Int64,
