@@ -23,7 +23,7 @@ Add this to your application's `shard.yml`:
 dependencies:
   arrow-ducklake:
     github: arrow-cr/arrow-ducklake
-    branch: main
+    version: ~> 1.0.0
 ```
 
 **Native prerequisites:** `libzstd-dev` and `pkg-config` (via `arrow-parquet`).
