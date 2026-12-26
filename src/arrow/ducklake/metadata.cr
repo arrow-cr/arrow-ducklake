@@ -379,34 +379,45 @@ module Arrow
       # All registered positional delete files (`ducklake_delete_file`).
       property delete_files : Array(DeleteFileRecord)
       # All per-file column statistics (`ducklake_file_column_stats`).
-      property file_column_stats : Array(FileColumnStats)
+      getter file_column_stats : Array(FileColumnStats)
+
+      def file_column_stats=(value : Array(FileColumnStats)) : Array(FileColumnStats)
+        @stats_index_lock.synchronize do
+          @stats_by_table = nil
+          @stats_indexed_count.clear
+        end
+        @file_column_stats = value
+      end
 
       @[JSON::Field(ignore: true)]
       @stats_index_lock = Sync::Mutex.new
       @[JSON::Field(ignore: true)]
       @stats_by_table : Hash(Int64, Hash(Int64, Array(FileColumnStats)))? = nil
       @[JSON::Field(ignore: true)]
-      @stats_indexed_count : Int32 = 0
+      @stats_indexed_count = Hash(Int64, Int32).new
 
-      # Returns a lazily maintained index of `file_column_stats` for `table_id`,
-      # keyed by `data_file_id`, avoiding full-catalog stats scans during planning.
+      # Returns a lazily maintained index of `file_column_stats` for `table_id` only,
+      # keyed by `data_file_id`, avoiding both full-catalog scans on repeat plans and
+      # upfront indexing of unrelated tables after a commit.
       def stats_for_table(table_id : Int64) : Hash(Int64, Array(FileColumnStats))?
         @stats_index_lock.synchronize do
-          index = @stats_by_table
-          if index.nil? || @file_column_stats.size < @stats_indexed_count
-            index = Hash(Int64, Hash(Int64, Array(FileColumnStats))).new
-            @stats_by_table = index
-            @stats_indexed_count = 0
+          index = (@stats_by_table ||= Hash(Int64, Hash(Int64, Array(FileColumnStats))).new)
+          seen = @stats_indexed_count[table_id]? || 0
+          by_file = index[table_id]?
+          if by_file.nil? || @file_column_stats.size < seen
+            by_file = Hash(Int64, Array(FileColumnStats)).new
+            index[table_id] = by_file
+            seen = 0
           end
-          if @stats_indexed_count < @file_column_stats.size
-            @stats_indexed_count.upto(@file_column_stats.size - 1) do |i|
+          if seen < @file_column_stats.size
+            seen.upto(@file_column_stats.size - 1) do |i|
               st = @file_column_stats.unsafe_fetch(i)
-              by_file = index[st.table_id]? || (index[st.table_id] = Hash(Int64, Array(FileColumnStats)).new)
+              next unless st.table_id == table_id
               (by_file[st.data_file_id] ||= [] of FileColumnStats) << st
             end
-            @stats_indexed_count = @file_column_stats.size
+            @stats_indexed_count[table_id] = @file_column_stats.size
           end
-          index[table_id]?
+          by_file.empty? ? nil : by_file
         end
       end
 
