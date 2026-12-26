@@ -383,10 +383,11 @@ module Arrow
 
       def file_column_stats=(value : Array(FileColumnStats)) : Array(FileColumnStats)
         @stats_index_lock.synchronize do
+          @file_column_stats = value
           @stats_by_table = nil
           @stats_indexed_count.clear
         end
-        @file_column_stats = value
+        value
       end
 
       @[JSON::Field(ignore: true)]

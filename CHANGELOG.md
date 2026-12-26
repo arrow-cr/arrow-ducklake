@@ -2,6 +2,10 @@
 
 All notable changes to `arrow-ducklake` are documented in this file.
 
+## v1.0.6
+
+- Release v1.0.6: synchronize file_column_stats= setter under stats_index_lock (2026-12-26)
+
 ## v1.0.4
 
 - Release v1.0.4: performance improvements from Opus 5.6 re-review (2026-12-26)

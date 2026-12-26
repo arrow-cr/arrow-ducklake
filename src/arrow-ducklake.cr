@@ -97,6 +97,6 @@ module Arrow
   # ```
   module DuckLake
     # Semantic version of the `arrow-ducklake` shard.
-    VERSION = "1.0.5"
+    VERSION = "1.0.6"
   end
 end
