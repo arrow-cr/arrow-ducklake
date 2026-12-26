@@ -23,6 +23,7 @@ module Arrow
         # Compares two versions of a table. New rows are expected at the end.
         def self.between(old : Array(T), new : Array(T)) : self
           rows = new([] of Array(Int64), [] of T, [] of T)
+          return rows if old.same?(new)
           index = 0
           old.each do |row|
             candidate = new[index]?

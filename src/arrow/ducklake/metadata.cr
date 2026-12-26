@@ -381,6 +381,35 @@ module Arrow
       # All per-file column statistics (`ducklake_file_column_stats`).
       property file_column_stats : Array(FileColumnStats)
 
+      @[JSON::Field(ignore: true)]
+      @stats_index_lock = Sync::Mutex.new
+      @[JSON::Field(ignore: true)]
+      @stats_by_table : Hash(Int64, Hash(Int64, Array(FileColumnStats)))? = nil
+      @[JSON::Field(ignore: true)]
+      @stats_indexed_count : Int32 = 0
+
+      # Returns a lazily maintained index of `file_column_stats` for `table_id`,
+      # keyed by `data_file_id`, avoiding full-catalog stats scans during planning.
+      def stats_for_table(table_id : Int64) : Hash(Int64, Array(FileColumnStats))?
+        @stats_index_lock.synchronize do
+          index = @stats_by_table
+          if index.nil? || @file_column_stats.size < @stats_indexed_count
+            index = Hash(Int64, Hash(Int64, Array(FileColumnStats))).new
+            @stats_by_table = index
+            @stats_indexed_count = 0
+          end
+          if @stats_indexed_count < @file_column_stats.size
+            @stats_indexed_count.upto(@file_column_stats.size - 1) do |i|
+              st = @file_column_stats.unsafe_fetch(i)
+              by_file = index[st.table_id]? || (index[st.table_id] = Hash(Int64, Array(FileColumnStats)).new)
+              (by_file[st.data_file_id] ||= [] of FileColumnStats) << st
+            end
+            @stats_indexed_count = @file_column_stats.size
+          end
+          index[table_id]?
+        end
+      end
+
       # Creates a `MetadataState` initialized with snapshot `0` and empty metadata tables
       # by default.
       def initialize(

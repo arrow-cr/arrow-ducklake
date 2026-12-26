@@ -1433,11 +1433,12 @@ module Arrow
         @metadata_store.read_state do |state|
           files = state.data_files.select { |f| f.table_id == table_id && f.visible_at?(snapshot_id) }.sort_by(&.file_order)
           cols = active_columns_for(state, table_id, snapshot_id)
-          file_ids = files.map(&.data_file_id).to_set
           stats_map = {} of {Int64, Int64} => FileColumnStats
-          state.file_column_stats.each do |st|
-            if st.table_id == table_id && file_ids.includes?(st.data_file_id)
-              stats_map[{st.data_file_id, st.column_id}] = st
+          if by_file = state.stats_for_table(table_id)
+            files.each do |f|
+              by_file[f.data_file_id]?.try &.each do |st|
+                stats_map[{st.data_file_id, st.column_id}] = st
+              end
             end
           end
           {files, cols, stats_map}
@@ -1470,22 +1471,24 @@ module Arrow
           all_cols = state.columns.select { |c| c.table_id == table_id }
           file_ids = files.map(&.data_file_id).to_set
           stats_by_file = Hash(Int64, Hash(Int64, FileColumnStats)).new
-          if need_stats && !file_ids.empty?
-            target_col_ids : Set(Int64)? = if pnames = pred_col_names
-              s = Set(Int64).new
-              cols.each { |c| s << c.column_id if pnames.includes?(c.column_name) }
-              s
-            else
-              nil
-            end
-            state.file_column_stats.each do |st|
-              next unless st.table_id == table_id
-              if tcids = target_col_ids
-                next unless tcids.includes?(st.column_id)
+          if need_stats && !files.empty?
+            if by_file = state.stats_for_table(table_id)
+              target_col_ids : Set(Int64)? = if pnames = pred_col_names
+                s = Set(Int64).new
+                cols.each { |c| s << c.column_id if pnames.includes?(c.column_name) }
+                s
+              else
+                nil
               end
-              next unless file_ids.includes?(st.data_file_id)
-              per_file = stats_by_file[st.data_file_id]? || (stats_by_file[st.data_file_id] = Hash(Int64, FileColumnStats).new)
-              per_file[st.column_id] = st
+              files.each do |f|
+                by_file[f.data_file_id]?.try &.each do |st|
+                  if tcids = target_col_ids
+                    next unless tcids.includes?(st.column_id)
+                  end
+                  per_file = stats_by_file[st.data_file_id]? || (stats_by_file[st.data_file_id] = Hash(Int64, FileColumnStats).new)
+                  per_file[st.column_id] = st
+                end
+              end
             end
           end
           dels_by_file = Hash(Int64, Array(DeleteFileRecord)).new
