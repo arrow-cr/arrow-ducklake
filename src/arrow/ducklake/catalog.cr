@@ -107,17 +107,38 @@ module Arrow
         total_bytes = files.sum(&.file_size_bytes)
         col_stats = {} of String => ColumnStatistics
         cols.each do |c|
-          nulls = 0_i64
+          nulls : Int64? = 0_i64
           min_v : String? = nil
           max_v : String? = nil
+          bounds_unknown = false
           files.each do |f|
             if st = stats_map[{f.data_file_id, c.column_id}]?
-              nulls += st.null_count
-              if mv = st.min_value
-                min_v = merge_bound(min_v, mv, c.column_type, want_min: true)
+              nulls = nulls.try(&.+(st.null_count))
+              if !bounds_unknown
+                if (mv = st.min_value) && (xv = st.max_value)
+                  min_v = merge_bound(min_v, mv, c.column_type, want_min: true)
+                  max_v = merge_bound(max_v, xv, c.column_type, want_min: false)
+                elsif st.null_count < f.record_count
+                  bounds_unknown = true
+                  min_v = nil
+                  max_v = nil
+                end
               end
-              if xv = st.max_value
-                max_v = merge_bound(max_v, xv, c.column_type, want_min: false)
+            elsif f.record_count > 0
+              if c.begin_snapshot > f.begin_snapshot
+                if default = c.initial_default
+                  unless bounds_unknown
+                    min_v = merge_bound(min_v, default, c.column_type, want_min: true)
+                    max_v = merge_bound(max_v, default, c.column_type, want_min: false)
+                  end
+                else
+                  nulls = nulls.try(&.+(f.record_count))
+                end
+              else
+                nulls = nil
+                bounds_unknown = true
+                min_v = nil
+                max_v = nil
               end
             end
           end

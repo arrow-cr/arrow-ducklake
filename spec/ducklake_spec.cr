@@ -457,6 +457,29 @@ describe Arrow::DuckLake do
               mb.release
             end
           end
+
+          # Columns added after older files account for their rows via null count or initial default.
+          tbl.add_column("n", Arrow::DataType.int64)
+          tbl.add_column("v", Arrow::DataType.int64, initial_default: "42")
+          evolved_schema = tbl.schema
+          b3 = Arrow::RecordBatch.new(evolved_schema, [
+            Arrow::Int64Array.from_values([30_i64], pool),
+            Arrow::Utf8ViewArray.from_nullable(["delta"], pool),
+            Arrow::Int64Array.from_values([7_i64], pool),
+            Arrow::Int64Array.from_values([5_i64], pool),
+          ] of Arrow::ColumnArray)
+          begin
+            catalog.append_batches("app", "items", [b3], pool)
+          ensure
+            b3.release
+          end
+          evolved = tbl.statistics
+          evolved.column("n").not_nil!.null_count.should eq(4_i64)
+          evolved.column("n").not_nil!.min_value.should eq("7")
+          evolved.column("n").not_nil!.max_value.should eq("7")
+          evolved.column("v").not_nil!.null_count.should eq(0_i64)
+          evolved.column("v").not_nil!.min_value.should eq("5")
+          evolved.column("v").not_nil!.max_value.should eq("42")
         ensure
           b1.release
           b2.release

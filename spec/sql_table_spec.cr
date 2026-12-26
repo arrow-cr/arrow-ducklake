@@ -453,6 +453,16 @@ module Arrow::DuckLake
         id, text = stats.column_statistics["id"], stats.column_statistics["s"]
         {id.min_value, id.max_value, id.null_count}.should eq({"-3", "5", 0})
         {text.min_value, text.max_value, text.null_count}.should eq({"a", "b", 1})
+
+        # Columns added after older files account for their rows via null count or initial default.
+        lake.add_column("main", "t", "n", DT.int64)
+        lake.add_column("main", "t", "v", DT.int64, default: 42_i64)
+        append(table, pool, [10_i64], ["c"], [7_i64], [5_i64])
+        evolved = table.statistics
+        col_n = evolved.column_statistics["n"]
+        col_v = evolved.column_statistics["v"]
+        {col_n.null_count, col_n.min_value, col_n.max_value}.should eq({3_i64, "7", "7"})
+        {col_v.null_count, col_v.min_value, col_v.max_value}.should eq({0_i64, "5", "42"})
       end
     end
 

@@ -155,22 +155,63 @@ module Arrow
             state = load(conn)
             files = load_files(conn, state)
             live = files.files.map(&.data_file_id).to_set
-            stats = conn.query("SELECT data_file_id, column_id, null_count, min_value, max_value FROM ducklake_file_column_stats WHERE table_id = ?", [@table_id] of Value)
-              .select { |row| live.includes?(SQL.int(row[0])) }.group_by { |row| SQL.int(row[1]) }
+            stats_by_key = {} of {Int64, Int64} => Row
+            conn.query("SELECT data_file_id, column_id, null_count, min_value, max_value FROM ducklake_file_column_stats WHERE table_id = ?", [@table_id] of Value).each do |row|
+              fid = SQL.int(row[0])
+              stats_by_key[{fid, SQL.int(row[1])}] = row if live.includes?(fid)
+            end
             columns = state.columns.select(&.supported?)
             inlined = files.inlined.flat_map { |rows| inlined_stats(rows, columns) }.group_by(&.column_id)
             result = {} of String => ColumnStatistics
             each_part(columns, "") do |name, column|
-              nulls = 0_i64
+              nulls : Int64? = 0_i64
               low : String? = nil
               high : String? = nil
-              (stats[column.column_id]? || [] of Row).each do |row|
-                nulls += SQL.size?(row[2]) || 0_i64
-                low, high = wider(low, high, SQL.str?(row[3]), SQL.str?(row[4]), column)
+              bounds_unknown = false
+              files.files.each do |file|
+                if row = stats_by_key[{file.data_file_id, column.column_id}]?
+                  nc = SQL.size?(row[2])
+                  nulls = nc ? nulls.try(&.+(nc)) : nil
+                  mn, mx = SQL.str?(row[3]), SQL.str?(row[4])
+                  unless bounds_unknown
+                    if mn && mx
+                      low, high = wider(low, high, mn, mx, column)
+                    elsif file.record_count > 0 && (nc.nil? || nc < file.record_count)
+                      bounds_unknown = true
+                      low = nil
+                      high = nil
+                    end
+                  end
+                elsif file.record_count > 0
+                  if column.begin_snapshot > file.begin_snapshot && column.parent_column.nil?
+                    if default = column.initial_default
+                      low, high = wider(low, high, default, default, column) unless bounds_unknown
+                    else
+                      nulls = nulls.try(&.+(file.record_count))
+                    end
+                  else
+                    nulls = nil
+                    bounds_unknown = true
+                    low = nil
+                    high = nil
+                  end
+                end
               end
               (inlined[column.column_id]? || [] of FileStats).each do |entry|
-                nulls += entry.null_count || 0_i64
-                low, high = wider(low, high, entry.min, entry.max, column)
+                if nc = entry.null_count
+                  nulls = nulls.try(&.+(nc))
+                else
+                  nulls = nil
+                end
+                unless bounds_unknown
+                  if (mn = entry.min) && (mx = entry.max)
+                    low, high = wider(low, high, mn, mx, column)
+                  elsif (vc = entry.value_count) && vc > 0
+                    bounds_unknown = true
+                    low = nil
+                    high = nil
+                  end
+                end
               end
               result[name] = ColumnStatistics.new(null_count: nulls, min_value: low, max_value: high)
             end

@@ -25,8 +25,8 @@ module Arrow
     # end
     # ```
     struct ColumnStatistics
-      # Total number of null values across active data files for this column.
-      getter null_count : Int64
+      # Total number of null values across active data files for this column, or `nil` if unknown.
+      getter null_count : Int64?
       # String-encoded minimum non-null value across active data files, or `nil` if unknown.
       getter min_value : String?
       # String-encoded maximum non-null value across active data files, or `nil` if unknown.
@@ -34,7 +34,7 @@ module Arrow
 
       # Creates aggregated column statistics with `null_count`, `min_value`, and `max_value`.
       def initialize(
-        @null_count : Int64 = 0_i64,
+        @null_count : Int64? = 0_i64,
         @min_value : String? = nil,
         @max_value : String? = nil,
       )
