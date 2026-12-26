@@ -341,8 +341,8 @@ describe Arrow::DuckLake do
           reopened.active_data_files("analytics", "sales").size.should eq(2)
           reopened.active_data_files("analytics", "sales", snapshot_id: snap_b3).size.should eq(3)
 
-          # Add a delete-file metadata record and verify metadata table visibility
-          reopened.add_delete_file("analytics", "sales", files_before[1].data_file_id, "dl_warehouse/del_1.parquet", 1_i64, 128_i64)
+          # Add a delete file and verify metadata table visibility
+          reopened.write_delete_file("analytics", "sales", files_before[1].data_file_id, [1_i64], pool)
           del_batch = reopened.read_metadata_table("ducklake_delete_file", pool).not_nil!
           begin
             del_batch["delete_count"].as(Arrow::Int64Array).raw_value(0).should eq(1_i64)
@@ -358,8 +358,8 @@ describe Arrow::DuckLake do
           # Still-active older file (b2, originally written with `amount`) remains readable after expire_snapshots!
           remaining = reopened.table("analytics", "sales").read_batches(pool: pool)
           begin
-            remaining.flat_map { |b| b["id"].as(Arrow::Int64Array).to_a.compact }.should eq([3_i64, 4_i64, 5_i64, 6_i64])
-            remaining.flat_map { |b| b["revenue"].as(Arrow::Float64Array).to_a.compact }.should eq([200.0, 350.0, 600.0, 800.0])
+            remaining.flat_map { |b| b["id"].as(Arrow::Int64Array).to_a.compact }.should eq([3_i64, 5_i64, 6_i64])
+            remaining.flat_map { |b| b["revenue"].as(Arrow::Float64Array).to_a.compact }.should eq([200.0, 600.0, 800.0])
           ensure
             remaining.each(&.release)
           end
@@ -748,8 +748,7 @@ describe Arrow::DuckLake do
           # Generic Table#scan with cancellation token
           cancel = Arrow::CancellationToken.new
           cancel.cancel
-          cancelled_batches = table.scan(pool: pool, cancellation: cancel).collect_batches
-          cancelled_batches.should be_empty
+          expect_raises(Arrow::CancelledError) { table.scan(pool: pool, cancellation: cancel).collect_batches }
 
           # IS NULL / IS NOT NULL file pruning via Arrow::Stats::Pruner
           plan_is_null : Arrow::Dataset::ScanPlan = table.plan_scan(predicates: [Arrow::Predicate.is_null("label")])
@@ -1070,6 +1069,104 @@ describe Arrow::DuckLake do
           b1.release
           b2.release
         end
+      end
+    end
+
+    it "reports a delete file that vanishes between planning and reading" do
+      with_directory do |dir|
+        with_checked_pool do |pool|
+          store = ObjectStore::LocalObjectStore.new(dir)
+          cat = Arrow::DuckLake::Catalog.open(store, "lake")
+          cat.create_schema("s")
+          schema = Arrow::Schema.new([Arrow::Field.new("id", Arrow::DataType.int64)])
+          cat.create_table("s", "t", schema)
+          table = cat.table("s", "t")
+          batch = Arrow::RecordBatch.new(schema, [Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool)] of Arrow::ColumnArray)
+          begin
+            table.append([batch], pool: pool)
+          ensure
+            batch.release
+          end
+          cat.write_delete_file("s", "t", table.data_files[0].data_file_id, [0_i64], pool: pool)
+          [false, true].each do |renamed|
+            table.rename_column("id", "x") && table.add_column("id", Arrow::DataType.int64, initial_default: "1") if renamed
+            plan = table.plan_scan
+            plan.describe
+            path = "#{dir}/#{table.delete_files[0].path}"
+            ::File.rename(path, "#{path}.away")
+            expect_raises(Arrow::DuckLake::NotFoundError, "missing") { plan.read_batches(pool: pool).each(&.release) }
+            ::File.rename("#{path}.away", path)
+            plan.read_batches(pool: pool).sum { |found| found.row_count.tap { found.release } }.should eq(1)
+          end
+        end
+      end
+    end
+
+    it "deletes what killed writers left behind, and nothing else" do
+      with_directory do |dir|
+        with_checked_pool do |pool|
+          store = ObjectStore::LocalObjectStore.new(dir)
+          schema = Arrow::Schema.new([Arrow::Field.new("id", Arrow::DataType.int64)])
+          # a lake, and another one inside of it
+          cat, inner = {"lake", "lake/inner"}.map do |prefix|
+            Arrow::DuckLake::Catalog.open(store, prefix).tap do |c|
+              c.create_schema("s")
+              c.create_table("s", "t", schema)
+              batch = Arrow::RecordBatch.new(schema, [Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool)] of Arrow::ColumnArray)
+              c.table("s", "t").append([batch], pool: pool)
+              batch.release
+              c.write_delete_file("s", "t", c.table("s", "t").data_files[0].data_file_id, [0_i64], pool: pool)
+            end
+          end
+          folder = "#{dir}/lake/s/t"
+          leftovers = [
+            "#{folder}/ducklake-7-#{UUID.random}.parquet", "#{folder}/ducklake-delete-7-#{UUID.random}.parquet",
+            "#{folder}/ducklake-8-#{UUID.random}.parquet.tmp.1a2b", "#{dir}/lake/ducklake_metadata.v00000000000000000009.json.tmp.ff",
+            "#{dir}/lake/ducklake_metadata.json.tmp.0",
+          ]
+          others = [
+            "#{folder}/ducklake-#{UUID.v7}.parquet", "#{folder}/mine.parquet", "#{folder}/notes.txt.tmp.1", "#{dir}/ducklake_metadata.json.tmp.1",
+            "#{dir}/lake/inner/s/t/ducklake-7-#{UUID.random}.parquet", "#{dir}/lake/inner/ducklake_metadata.json.tmp.1",
+          ]
+          (leftovers + others).each { |path| ::File.write(path, "x") }
+          before = Dir.glob("#{dir}/**/*").to_set
+          cat.delete_orphaned_files.should be_empty
+          relative = leftovers.map(&.lchop("#{dir}/")).sort!
+          cat.delete_orphaned_files(older_than: Time.utc + 1.minute, dry_run: true).sort!.should eq(relative)
+          Dir.glob("#{dir}/**/*").to_set.should eq(before)
+          cat.delete_orphaned_files(older_than: Time.utc + 1.minute).sort!.should eq(relative)
+          (before - Dir.glob("#{dir}/**/*").to_set).should eq(leftovers.to_set)
+          {cat, inner}.each do |c|
+            Arrow::DuckLake::Catalog.open(store, c.data_prefix).table("s", "t").read_batches(pool: pool).sum { |found| found.row_count.tap { found.release } }.should eq(1)
+          end
+          memory = Arrow::DuckLake::Catalog.open(ObjectStore::MemoryObjectStore.new, "lake")
+          memory.data_store.put("lake/s/t/ducklake-1-#{UUID.random}.parquet", Bytes.new(1))
+          memory.delete_orphaned_files(older_than: Time.utc + 1.minute).size.should eq(1)
+        end
+      end
+    end
+
+    it "keeps a delete file that another data file still has when it removes snapshots" do
+      with_checked_pool do |pool|
+        store = ObjectStore::MemoryObjectStore.new
+        cat = Arrow::DuckLake::Catalog.open(store, "lake")
+        cat.create_schema("s")
+        schema = Arrow::Schema.new([Arrow::Field.new("id", Arrow::DataType.int64)])
+        cat.create_table("s", "t", schema)
+        2.times do
+          batch = Arrow::RecordBatch.new(schema, [Arrow::Int64Array.from_values([1_i64, 2_i64], pool: pool)] of Arrow::ColumnArray)
+          cat.table("s", "t").append([batch], pool: pool)
+          batch.release
+        end
+        a, b = cat.active_data_files("s", "t")
+        shared = "lake/s/t/deletes.parquet"
+        bytes, count = Arrow::Dataset::PositionalDeletes.write_single_file_deletes(store, shared, b.path, [0_i64], pool: pool, options: Arrow::Parquet::WriterOptions.new)
+        {a, b}.each { |file| cat.add_delete_file("s", "t", file.data_file_id, shared, count, bytes) }
+        cat.delete_files("s", "t", [a.data_file_id])
+        cat.expire_snapshots(cat.current_snapshot_id, delete_orphan_files: true)
+        store.exists?(a.path).should be_false
+        store.exists?(shared).should be_true
+        cat.table("s", "t").read_batches(pool: pool).sum { |found| found.row_count.tap { found.release } }.should eq(1)
       end
     end
 

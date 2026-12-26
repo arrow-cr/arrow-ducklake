@@ -24,16 +24,17 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libzstd-dev libssl-dev pkg-config
+          sudo apt-get install -y --no-install-recommends libzstd-dev libssl-dev zlib1g-dev libgmp-dev libsqlite3-dev pkg-config
 
       - name: Install native dependencies (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install zstd openssl@3 pkg-config
+          brew install zstd openssl@3 gmp pkg-config
           ZSTD_PREFIX="$(brew --prefix zstd)"
           SSL_PREFIX="$(brew --prefix openssl@3)"
-          echo "PKG_CONFIG_PATH=${ZSTD_PREFIX}/lib/pkgconfig:${SSL_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
-          echo "LIBRARY_PATH=${ZSTD_PREFIX}/lib:${SSL_PREFIX}/lib:${LIBRARY_PATH}" >> "$GITHUB_ENV"
+          GMP_PREFIX="$(brew --prefix gmp)"
+          echo "PKG_CONFIG_PATH=${ZSTD_PREFIX}/lib/pkgconfig:${SSL_PREFIX}/lib/pkgconfig:${GMP_PREFIX}/lib/pkgconfig:${PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+          echo "LIBRARY_PATH=${ZSTD_PREFIX}/lib:${SSL_PREFIX}/lib:${GMP_PREFIX}/lib:${LIBRARY_PATH}" >> "$GITHUB_ENV"
 
       - name: Install Crystal 1.22.3
         uses: crystal-lang/install-crystal@v1
@@ -56,3 +57,47 @@ jobs:
 
       - name: Run crystal spec (-Dexecution_context)
         run: crystal spec -Dexecution_context --verbose
+
+      - name: Run crystal spec (--release)
+        run: crystal spec --release --verbose
+
+  postgres:
+    name: "Test (PostgreSQL)"
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libzstd-dev libssl-dev zlib1g-dev libgmp-dev libsqlite3-dev pkg-config
+
+      - name: Install Crystal 1.22.3
+        uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: "1.22.3"
+
+      - name: Install shard dependencies
+        run: shards install
+
+      - name: Run crystal spec
+        env:
+          DUCKLAKE_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/postgres
+        run: |
+          crystal spec spec/postgres_spec.cr --verbose
+          crystal spec spec/postgres_spec.cr -Dexecution_context --verbose
+          crystal spec spec/postgres_spec.cr --release --verbose

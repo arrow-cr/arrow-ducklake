@@ -60,15 +60,15 @@ module Arrow
             column_id: c.column_id,
             value_count: vc,
             null_count: nc,
-            min_value: format_stat_value(st.min),
-            max_value: format_stat_value(st.max),
+            min_value: format_stat_value(st.min, c),
+            max_value: format_stat_value(st.max, c),
           )
         end
 
         {total_rows, stats}
       end
 
-      private def format_stat_value(val : Arrow::PredicateValue) : String?
+      private def format_stat_value(val : Arrow::PredicateValue, column : ColumnRecord) : String?
         case val
         when Nil
           nil
@@ -76,6 +76,11 @@ module Arrow
           val
         when Bytes
           nil
+        when Int128
+          scale = Types.to_arrow_type(column.column_type).decimal_scale
+          digits = val.abs.to_s.rjust(scale + 1, '0')
+          text = scale > 0 ? digits.insert(digits.size - scale, '.') : digits
+          val < 0 ? "-#{text}" : text
         else
           val.to_s
         end

@@ -796,48 +796,56 @@ module Arrow
           {sch, tbl, c, cur.next_file_id}
         end
 
-        write_schema = batches.first?.try(&.schema) || Arrow::Schema.new(cols.map(&.to_arrow_field))
-        rel_path = build_data_file_path(sch_rec.path, tbl_rec.path, pre_file_id)
-        file_size_bytes = Arrow::Dataset::ParquetIO.write_batches(
-          @data_store,
-          rel_path,
-          write_schema,
-          batches,
-          pool: pool,
-          options: options,
-        )
+        validate_batches!(cols, batches)
+        rel_path : String? = nil
+        file_size_bytes = 0_i64
+        if batches.any? { |b| b.row_count > 0 }
+          path = build_data_file_path(sch_rec.path, tbl_rec.path, pre_file_id)
+          file_size_bytes = DuckLake.storing("write file #{path.inspect}") do
+            Arrow::Dataset::ParquetIO.write_batches(@data_store, path, batches.first.schema, batches, pool: pool, options: options)
+          end
+          rel_path = path
+        end
 
         @metadata_store.transact do |state|
           cur = state.current_snapshot
           sch = find_schema!(state, schema_name, cur.snapshot_id)
           tbl = find_table!(state, sch.schema_id, table_name, cur.snapshot_id)
           cur_cols = active_columns_for(state, tbl.table_id, cur.snapshot_id)
+          ensure_columns_unchanged!(schema_name, table_name, cols, cur_cols)
           new_snap_id = cur.snapshot_id + 1_i64
-          file_id = cur.next_file_id
+          next_fid = cur.next_file_id
+          if path = rel_path
+            file_id = next_fid
+            next_fid += 1_i64
+            row_count, col_stats = StatsCollector.collect(file_id, tbl.table_id, cur_cols, batches)
+            file_order = 0_i64
+            row_id_start = 0_i64
+            state.data_files.each do |f|
+              next unless f.table_id == tbl.table_id
+              file_order = Math.max(file_order, f.file_order + 1)
+              row_id_start = Math.max(row_id_start, f.row_id_start + f.record_count)
+            end
 
-          row_count, col_stats = StatsCollector.collect(file_id, tbl.table_id, cur_cols, batches)
-          existing_files = state.data_files.select { |f| f.table_id == tbl.table_id && f.visible_at?(cur.snapshot_id) }
-          row_id_start = existing_files.sum(&.record_count)
-          file_order = existing_files.size.to_i64
-
-          state.data_files << DataFileRecord.new(
-            data_file_id: file_id,
-            table_id: tbl.table_id,
-            begin_snapshot: new_snap_id,
-            file_order: file_order,
-            path: rel_path,
-            record_count: row_count,
-            file_size_bytes: file_size_bytes,
-            row_id_start: row_id_start,
-          )
-          col_stats.each { |st| state.file_column_stats << st }
+            state.data_files << DataFileRecord.new(
+              data_file_id: file_id,
+              table_id: tbl.table_id,
+              begin_snapshot: new_snap_id,
+              file_order: file_order,
+              path: path,
+              record_count: row_count,
+              file_size_bytes: file_size_bytes,
+              row_id_start: row_id_start,
+            )
+            col_stats.each { |st| state.file_column_stats << st }
+          end
 
           state.snapshots << Snapshot.new(
             snapshot_id: new_snap_id,
             snapshot_time: Time.utc.to_unix_ms,
             schema_version: cur.schema_version,
             next_catalog_id: cur.next_catalog_id,
-            next_file_id: file_id + 1_i64,
+            next_file_id: next_fid,
           )
           new_snap_id
         end
@@ -860,21 +868,17 @@ module Arrow
           {sch, tbl, c, cur.next_file_id}
         end
 
+        validate_batches!(cols, batches)
         has_rows = batches.any? { |b| b.row_count > 0 }
         rel_path : String? = nil
         file_size_bytes = 0_i64
 
         if has_rows
-          write_schema = batches.first?.try(&.schema) || Arrow::Schema.new(cols.map(&.to_arrow_field))
+          write_schema = batches.first.schema
           path = build_data_file_path(sch_rec.path, tbl_rec.path, pre_file_id)
-          file_size_bytes = Arrow::Dataset::ParquetIO.write_batches(
-            @data_store,
-            path,
-            write_schema,
-            batches,
-            pool: pool,
-            options: options,
-          )
+          file_size_bytes = DuckLake.storing("write file #{path.inspect}") do
+            Arrow::Dataset::ParquetIO.write_batches(@data_store, path, write_schema, batches, pool: pool, options: options)
+          end
           rel_path = path
         end
 
@@ -883,6 +887,7 @@ module Arrow
           sch = find_schema!(state, schema_name, cur.snapshot_id)
           tbl = find_table!(state, sch.schema_id, table_name, cur.snapshot_id)
           cur_cols = active_columns_for(state, tbl.table_id, cur.snapshot_id)
+          ensure_columns_unchanged!(schema_name, table_name, cols, cur_cols)
           new_snap_id = cur.snapshot_id + 1_i64
 
           state.data_files.each_with_index do |df, i|
@@ -966,6 +971,11 @@ module Arrow
           cur = state.current_snapshot
           sch = find_schema!(state, schema_name, cur.snapshot_id)
           tbl = find_table!(state, sch.schema_id, table_name, cur.snapshot_id)
+          target = state.data_files.find { |f| f.table_id == tbl.table_id && f.data_file_id == data_file_id } ||
+                   raise NotFoundError.new("DuckLake data file #{data_file_id} not found in #{schema_name}.#{table_name}")
+          unless target.visible_at?(cur.snapshot_id)
+            raise ConflictError.new("DuckLake data file #{data_file_id} was removed from #{schema_name}.#{table_name} concurrently")
+          end
           new_snap_id = cur.snapshot_id + 1_i64
           del_id = cur.next_file_id
 
@@ -1014,14 +1024,9 @@ module Arrow
         end
 
         rel_path = build_delete_file_path(sch_rec.path, tbl_rec.path, pre_file_id)
-        written_bytes, deleted_count = Arrow::Dataset::PositionalDeletes.write_single_file_deletes(
-          @data_store,
-          rel_path,
-          data_file.path,
-          positions,
-          pool: pool,
-          options: options,
-        )
+        written_bytes, deleted_count = DuckLake.storing("write file #{rel_path.inspect}") do
+          Arrow::Dataset::PositionalDeletes.write_single_file_deletes(@data_store, rel_path, data_file.path, positions, pool: pool, options: options)
+        end
 
         add_delete_file(
           schema_name,
@@ -1046,6 +1051,7 @@ module Arrow
       ) : Int32
         orphan_paths = [] of String
         expired_count = @metadata_store.transact do |state|
+          orphan_paths.clear
           latest_id = state.current_snapshot.snapshot_id
           cutoff = Math.min(older_than_snapshot_id, latest_id)
 
@@ -1092,14 +1098,56 @@ module Arrow
           end
 
           state.schemas.reject! { |s| (es = s.end_snapshot) && es <= cutoff }
+          # Another entry can have the same file.
+          orphan_paths -= state.data_files.map(&.path)
+          orphan_paths -= state.delete_files.map(&.path)
           removed
         end
 
         if delete_orphan_files && !orphan_paths.empty?
-          existing = orphan_paths.select { |p| @data_store.exists?(p) }
-          @data_store.delete_many(existing) unless existing.empty?
+          DuckLake.storing("delete old files") do
+            existing = orphan_paths.select { |p| @data_store.exists?(p) }
+            @data_store.delete_many(existing) unless existing.empty?
+          end
         end
         expired_count
+      end
+
+      # Names of the files that this class writes. SQL catalogs, which can share the directories
+      # after a migration, use others.
+      private OWN_FILE = /\Aducklake-(delete-)?\d+-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\.parquet\z/
+
+      # Deletes the data and delete files below `#data_prefix` that the catalog does not know,
+      # and partly written files. Writers leave them behind when they are killed, or when their
+      # commit fails. Returns their paths; with `dry_run` nothing is deleted.
+      #
+      # Files that changed after `older_than` are kept, since a running writer can be about to commit
+      # them. By default that is two days ago.
+      #
+      # ```
+      # catalog.delete_orphaned_files(older_than: Time.utc - 1.hour)
+      # ```
+      def delete_orphaned_files(older_than : Time? = nil, dry_run : Bool = false) : Array(String)
+        started = Time.utc
+        limit = older_than || started - Leftovers::DEFAULT_AGE
+        # List first, so that files committed in between are known.
+        prefix = @data_prefix.empty? || @data_prefix.ends_with?('/') ? @data_prefix : "#{@data_prefix}/"
+        files = DuckLake.storing("list #{prefix.inspect}") { @data_store.list(prefix) }.select { |path| ::File.basename(path).matches?(OWN_FILE) }
+        files.concat(Leftovers.temporary_files(@data_store, prefix, OWN_FILE))
+        # Tables are two levels down. What is deeper belongs to a lake inside of this one.
+        # A path that does not begin with the prefix is one that the store names in another way than the catalog.
+        stores = files.select { |path| path.starts_with?(prefix) && path.lchop(prefix).count('/') == 2 }.to_h { |path| {path, @data_store} }
+        if (metadata = @metadata_store).is_a?(ObjectStoreMetadataStore)
+          metadata.temporary_files.each { |path| stores[path] = metadata.store }
+        end
+        return [] of String if stores.empty?
+        reload
+        known = @metadata_store.read_state do |state|
+          state.data_files.map(&.path).to_set.concat(state.delete_files.map(&.path))
+        end
+        orphans = stores.keys.select { |path| !known.includes?(path) && Leftovers.old?(stores[path], path, limit, started) }
+        orphans.each { |path| DuckLake.storing("delete file #{path.inspect}") { stores[path].delete(path) } } unless dry_run
+        orphans
       end
 
       # --- Schema Evolution (by permanent `column_id`) ---
@@ -1124,6 +1172,10 @@ module Arrow
         field : Arrow::Field,
         initial_default : String? = nil,
       ) : Int64
+        if default = initial_default
+          parsed = Arrow::Predicate.parse_partition_value(default, field.data_type)
+          raise Arrow::SchemaError.new("Invalid default #{default.inspect} for column #{field.name.inspect} of type #{field.data_type}") if parsed.nil?
+        end
         @metadata_store.transact do |state|
           cur = state.current_snapshot
           sch = find_schema!(state, schema_name, cur.snapshot_id)
@@ -1455,18 +1507,24 @@ module Arrow
           tbl = find_table!(state, sch.schema_id, table_name, cur.snapshot_id)
           new_snap_id = cur.snapshot_id + 1_i64
 
-          matched = 0
+          removed = Set(Int64).new
           state.data_files.each_with_index do |df, i|
             next unless df.table_id == tbl.table_id && df.visible_at?(cur.snapshot_id)
             if yield df
               df.end_snapshot = new_snap_id
               state.data_files[i] = df
-              matched += 1
+              removed << df.data_file_id
             end
           end
 
-          if matched == 0
+          if removed.empty?
             raise NotFoundError.new("No active DuckLake data files matched for deletion in #{schema_name}.#{table_name}")
+          end
+          state.delete_files.each_with_index do |df, i|
+            if removed.includes?(df.data_file_id) && df.table_id == tbl.table_id && df.visible_at?(cur.snapshot_id)
+              df.end_snapshot = new_snap_id
+              state.delete_files[i] = df
+            end
           end
 
           state.snapshots << Snapshot.new(
@@ -1515,6 +1573,47 @@ module Arrow
         return "schema_evolution" if changed_col
 
         nil
+      end
+
+      # Rejects batches whose columns cannot be stored as the table's columns. Nullable
+      # table columns may be missing.
+      private def validate_batches!(cols : Array(ColumnRecord), batches : Array(Arrow::RecordBatch)) : Nil
+        first = batches.first?.try(&.schema) || return
+        by_name = cols.to_h { |c| {c.column_name, c} }
+        first.fields.each do |field|
+          col = by_name[field.name]? || raise Arrow::SchemaError.new("Column #{field.name.inspect} does not exist in the DuckLake table")
+          type = Types.from_arrow_type(field.data_type)
+          next if type == Types.from_arrow_type(col.to_arrow_field.data_type)
+          raise Arrow::SchemaError.new("Column #{field.name.inspect} has type #{type}, expected #{col.column_type}")
+        end
+        raise Arrow::SchemaError.new("Batch has duplicate column names") if first.fields.map(&.name).uniq!.size != first.size
+
+        required = cols.reject(&.nullable?)
+        required.each do |col|
+          next if first.index_of?(col.column_name)
+          raise Arrow::SchemaError.new("Batch lacks the required column #{col.column_name.inspect}")
+        end
+        batches.each do |batch|
+          unless batch.schema.fields.map { |f| {f.name, f.data_type} } == first.fields.map { |f| {f.name, f.data_type} }
+            raise Arrow::SchemaError.new("All batches of a write must have the same columns")
+          end
+          required.each do |col|
+            raise Arrow::SchemaError.new("Null value in required column #{col.column_name.inspect}") if selected_null?(batch, col.column_name)
+          end
+        end
+      end
+
+      private def selected_null?(batch : Arrow::RecordBatch, name : String) : Bool
+        column = batch[name]
+        return false if column.null_count == 0
+        selection = batch.selection || return true
+        (0...selection.size).any? { |i| column.null?(selection[i].to_i32) }
+      end
+
+      # The columns a data file was written with must still be current when it is committed.
+      private def ensure_columns_unchanged!(schema_name : String, table_name : String, staged : Array(ColumnRecord), current : Array(ColumnRecord)) : Nil
+        return if staged == current
+        raise ConflictError.new("The columns of DuckLake table #{schema_name}.#{table_name} changed during the write")
       end
 
       private def namespace_to_schema(namespace : Array(String)) : String

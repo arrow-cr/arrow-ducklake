@@ -70,7 +70,7 @@ module Arrow
               col_stats[col_name] = Arrow::Stats::ColumnStats.new(
                 null_count: st.null_count,
                 min: Arrow::Predicate.parse_partition_value(st.min_value, dt),
-                max: Arrow::Predicate.parse_partition_value(st.max_value, dt),
+                max: upper_bound(Arrow::Predicate.parse_partition_value(st.max_value, dt), st),
               )
             end
           elsif col.begin_snapshot > file.begin_snapshot && col.initial_default.nil?
@@ -85,6 +85,13 @@ module Arrow
         end
 
         Arrow::Stats::Pruner.can_prune_all?(preds, effective_rows, col_stats)
+      end
+
+      # NaN is not part of the statistics, so a file with a single float value may
+      # hold other values too and must survive an inequality filter.
+      private def upper_bound(value : Arrow::PredicateValue, stats : FileColumnStats) : Arrow::PredicateValue
+        return value unless value.is_a?(Float32 | Float64) && stats.min_value == stats.max_value
+        value.next_float
       end
     end
   end

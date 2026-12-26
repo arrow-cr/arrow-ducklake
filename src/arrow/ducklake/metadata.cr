@@ -12,6 +12,11 @@ module Arrow
     struct Snapshot
       include JSON::Serializable
 
+      # :nodoc:
+      def metadata_key : {Int64}
+        {@snapshot_id}
+      end
+
       # Monotonically increasing snapshot identifier starting at `0`.
       getter snapshot_id : Int64
       # Snapshot creation timestamp in Unix epoch milliseconds (UTC).
@@ -43,6 +48,11 @@ module Arrow
     # ```
     struct SchemaRecord
       include JSON::Serializable
+
+      # :nodoc:
+      def metadata_key : {Int64, Int64}
+        {@schema_id, @begin_snapshot}
+      end
 
       # Permanent numeric identifier of the schema.
       getter schema_id : Int64
@@ -83,6 +93,11 @@ module Arrow
     # ```
     struct TableRecord
       include JSON::Serializable
+
+      # :nodoc:
+      def metadata_key : {Int64, Int64}
+        {@table_id, @begin_snapshot}
+      end
 
       # Permanent numeric identifier of the table.
       getter table_id : Int64
@@ -128,6 +143,11 @@ module Arrow
     # ```
     struct ColumnRecord
       include JSON::Serializable
+
+      # :nodoc:
+      def metadata_key : {Int64, Int64}
+        {@column_id, @begin_snapshot}
+      end
 
       # Permanent column identifier preserved across renames.
       getter column_id : Int64
@@ -185,6 +205,11 @@ module Arrow
     struct DataFileRecord
       include JSON::Serializable
 
+      # :nodoc:
+      def metadata_key : {Int64}
+        {@data_file_id}
+      end
+
       # Unique numeric identifier of the data file.
       getter data_file_id : Int64
       # Owning `TableRecord#table_id`.
@@ -239,6 +264,11 @@ module Arrow
     struct DeleteFileRecord
       include JSON::Serializable
 
+      # :nodoc:
+      def metadata_key : {Int64}
+        {@delete_file_id}
+      end
+
       # Unique numeric identifier of the positional delete file.
       getter delete_file_id : Int64
       # Owning `TableRecord#table_id`.
@@ -292,6 +322,11 @@ module Arrow
     # ```
     struct FileColumnStats
       include JSON::Serializable
+
+      # :nodoc:
+      def metadata_key : {Int64, Int64}
+        {@data_file_id, @column_id}
+      end
 
       # Associated `DataFileRecord#data_file_id`.
       getter data_file_id : Int64
@@ -377,11 +412,38 @@ module Arrow
       # Fast zero-key-allocation byte-pointer JSON parser for `MetadataState`,
       # falling back to `MetadataState.from_json` on any escaped/unusual JSON syntax.
       def self.from_json_bytes(raw : Bytes) : MetadataState
-        if parsed = try_parse_fast(raw)
-          return parsed
-        end
-        from_json(String.new(raw))
+        raise DuckLakeError.new("Invalid DuckLake metadata: malformed UTF-8") unless Unicode.valid?(raw)
+        state = parse(raw)
+        state.validate!
+        state
+      rescue ex : JSON::Error | OverflowError | ArgumentError
+        raise DuckLakeError.new("Invalid DuckLake metadata: #{ex.message}", cause: ex)
       end
+
+      # Parses valid UTF-8 without checking what it says.
+      protected def self.parse(raw : Bytes) : MetadataState
+        try_parse_fast(raw) || from_json(String.new(raw))
+      end
+
+      # Checks the invariants every reader relies on.
+      protected def validate! : Nil
+        raise DuckLakeError.new("Invalid DuckLake metadata: no snapshots") if @snapshots.empty?
+        @snapshots.each_cons_pair do |a, b|
+          raise DuckLakeError.new("Invalid DuckLake metadata: snapshot ids are not increasing") if b.snapshot_id <= a.snapshot_id
+        end
+        if @data_files.any? { |f| f.record_count < 0 || f.file_size_bytes < 0 }
+          raise DuckLakeError.new("Invalid DuckLake metadata: negative data file size")
+        end
+        in_range = @snapshots.all? { |s| s.snapshot_id < MAX_NUMBER && s.schema_version < MAX_NUMBER && s.next_catalog_id < MAX_NUMBER && s.next_file_id < MAX_NUMBER } &&
+                   @data_files.all? { |f| f.record_count < MAX_NUMBER && f.file_size_bytes < MAX_NUMBER && f.file_order < MAX_NUMBER && f.row_id_start < MAX_NUMBER }
+        raise DuckLakeError.new("Invalid DuckLake metadata: a number is too large") unless in_range
+      end
+
+      # Far more than any lake has of anything, and little enough to add without overflow.
+      private MAX_NUMBER = 1_i64 << 56
+
+      # Marks numbers absent from a record, which the strict parser then reports.
+      private MISSING = Int64::MIN
 
       private def self.try_parse_fast(raw : Bytes) : MetadataState?
         ptr = raw.to_unsafe
@@ -456,6 +518,7 @@ module Arrow
           end
         end
 
+        return nil unless FastJson.skip_ws(ptr, i, len) == len
         return nil unless snapshots && schemas && tables && columns && data_files && delete_files && file_column_stats
         new(
           snapshots: snapshots,
@@ -518,7 +581,7 @@ module Arrow
       private def self.parse_snapshots(ptr : Pointer(UInt8), i : Int32, len : Int32) : {Array(Snapshot)?, Int32}
         out = Array(Snapshot).new
         ni = parse_array(ptr, i, len) do |pos|
-          sid = 0_i64; stime = 0_i64; sver = 0_i64; ncat = 0_i64; nfile = 0_i64
+          sid = MISSING; stime = MISSING; sver = MISSING; ncat = MISSING; nfile = MISSING
           ep = parse_object(ptr, pos, len) do |ks, klen, vp|
             res = FastJson.read_i64(ptr, vp, len)
             next {vp, false} unless res
@@ -539,6 +602,7 @@ module Arrow
             {np, true}
           end
           next {pos, false} if ep < 0
+          next {pos, false} if sid == MISSING || stime == MISSING || sver == MISSING || ncat == MISSING || nfile == MISSING
           out << Snapshot.new(sid, stime, sver, ncat, nfile)
           {ep, true}
         end
@@ -548,7 +612,7 @@ module Arrow
       private def self.parse_schemas(ptr : Pointer(UInt8), i : Int32, len : Int32) : {Array(SchemaRecord)?, Int32}
         out = Array(SchemaRecord).new
         ni = parse_array(ptr, i, len) do |pos|
-          sid = 0_i64; uuid = ""; bsnap = 0_i64; esnap : Int64? = nil; name = ""; path = ""
+          sid = MISSING; uuid = ""; bsnap = MISSING; esnap : Int64? = nil; name = ""; path = ""
           ep = parse_object(ptr, pos, len) do |ks, klen, vp|
             if FastJson.match_key?(ptr, ks, klen, "schema_id")
               res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; sid, np = res; {np, true}
@@ -567,6 +631,7 @@ module Arrow
             end
           end
           next {pos, false} if ep < 0
+          next {pos, false} if sid == MISSING || bsnap == MISSING || uuid.empty? || name.empty? || path.empty?
           out << SchemaRecord.new(sid, uuid, bsnap, name, path, esnap)
           {ep, true}
         end
@@ -576,7 +641,7 @@ module Arrow
       private def self.parse_tables(ptr : Pointer(UInt8), i : Int32, len : Int32) : {Array(TableRecord)?, Int32}
         out = Array(TableRecord).new
         ni = parse_array(ptr, i, len) do |pos|
-          tid = 0_i64; uuid = ""; bsnap = 0_i64; esnap : Int64? = nil; sid = 0_i64; name = ""; path = ""
+          tid = MISSING; uuid = ""; bsnap = MISSING; esnap : Int64? = nil; sid = MISSING; name = ""; path = ""
           ep = parse_object(ptr, pos, len) do |ks, klen, vp|
             if FastJson.match_key?(ptr, ks, klen, "table_id")
               res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; tid, np = res; {np, true}
@@ -597,6 +662,7 @@ module Arrow
             end
           end
           next {pos, false} if ep < 0
+          next {pos, false} if tid == MISSING || bsnap == MISSING || sid == MISSING || uuid.empty? || name.empty? || path.empty?
           out << TableRecord.new(tid, uuid, bsnap, sid, name, path, esnap)
           {ep, true}
         end
@@ -606,8 +672,8 @@ module Arrow
       private def self.parse_columns(ptr : Pointer(UInt8), i : Int32, len : Int32) : {Array(ColumnRecord)?, Int32}
         out = Array(ColumnRecord).new
         ni = parse_array(ptr, i, len) do |pos|
-          cid = 0_i64; bsnap = 0_i64; esnap : Int64? = nil; tid = 0_i64; corder = 0
-          cname = ""; ctype = ""; nullable = true; init_def : String? = nil
+          cid = MISSING; bsnap = MISSING; esnap : Int64? = nil; tid = MISSING; corder = -1
+          cname = ""; ctype = ""; nullable : Bool? = nil; init_def : String? = nil
           ep = parse_object(ptr, pos, len) do |ks, klen, vp|
             if FastJson.match_key?(ptr, ks, klen, "column_id")
               res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; cid, np = res; {np, true}
@@ -632,6 +698,7 @@ module Arrow
             end
           end
           next {pos, false} if ep < 0
+          next {pos, false} if nullable.nil? || corder < 0 || cid == MISSING || bsnap == MISSING || tid == MISSING || cname.empty? || ctype.empty?
           out << ColumnRecord.new(cid, bsnap, tid, corder, cname, ctype, nullable, init_def, esnap)
           {ep, true}
         end
@@ -641,8 +708,8 @@ module Arrow
       private def self.parse_data_files(ptr : Pointer(UInt8), i : Int32, len : Int32) : {Array(DataFileRecord)?, Int32}
         out = Array(DataFileRecord).new
         ni = parse_array(ptr, i, len) do |pos|
-          dfid = 0_i64; tid = 0_i64; bsnap = 0_i64; esnap : Int64? = nil
-          forder = 0_i64; path = ""; fmt = "PARQUET"; rcnt = 0_i64; fsize = 0_i64; rstart = 0_i64
+          dfid = MISSING; tid = MISSING; bsnap = MISSING; esnap : Int64? = nil
+          forder = MISSING; path = ""; fmt = ""; rcnt = MISSING; fsize = MISSING; rstart = MISSING
           ep = parse_object(ptr, pos, len) do |ks, klen, vp|
             if FastJson.match_key?(ptr, ks, klen, "data_file_id")
               res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; dfid, np = res; {np, true}
@@ -669,6 +736,7 @@ module Arrow
             end
           end
           next {pos, false} if ep < 0
+          next {pos, false} if dfid == MISSING || tid == MISSING || bsnap == MISSING || forder == MISSING || rcnt == MISSING || fsize == MISSING || rstart == MISSING || path.empty? || fmt.empty?
           out << DataFileRecord.new(dfid, tid, bsnap, forder, path, rcnt, fsize, rstart, fmt, esnap)
           {ep, true}
         end
@@ -678,8 +746,8 @@ module Arrow
       private def self.parse_delete_files(ptr : Pointer(UInt8), i : Int32, len : Int32) : {Array(DeleteFileRecord)?, Int32}
         out = Array(DeleteFileRecord).new
         ni = parse_array(ptr, i, len) do |pos|
-          delid = 0_i64; tid = 0_i64; bsnap = 0_i64; esnap : Int64? = nil
-          dfid = 0_i64; path = ""; dcnt = 0_i64; fsize = 0_i64
+          delid = MISSING; tid = MISSING; bsnap = MISSING; esnap : Int64? = nil
+          dfid = MISSING; path = ""; dcnt = MISSING; fsize = MISSING
           ep = parse_object(ptr, pos, len) do |ks, klen, vp|
             if FastJson.match_key?(ptr, ks, klen, "delete_file_id")
               res = FastJson.read_i64(ptr, vp, len); next {vp, false} unless res; delid, np = res; {np, true}
@@ -702,6 +770,7 @@ module Arrow
             end
           end
           next {pos, false} if ep < 0
+          next {pos, false} if delid == MISSING || tid == MISSING || bsnap == MISSING || dfid == MISSING || dcnt == MISSING || fsize == MISSING || path.empty?
           out << DeleteFileRecord.new(delid, tid, bsnap, dfid, path, dcnt, fsize, esnap)
           {ep, true}
         end
@@ -711,7 +780,7 @@ module Arrow
       private def self.parse_file_column_stats(ptr : Pointer(UInt8), i : Int32, len : Int32) : {Array(FileColumnStats)?, Int32}
         out = Array(FileColumnStats).new
         ni = parse_array(ptr, i, len) do |pos|
-          dfid = 0_i64; tid = 0_i64; cid = 0_i64; vcnt = 0_i64; ncnt = 0_i64
+          dfid = MISSING; tid = MISSING; cid = MISSING; vcnt = MISSING; ncnt = MISSING
           min_v : String? = nil; max_v : String? = nil
           ep = parse_object(ptr, pos, len) do |ks, klen, vp|
             if FastJson.match_key?(ptr, ks, klen, "data_file_id")
@@ -733,6 +802,7 @@ module Arrow
             end
           end
           next {pos, false} if ep < 0
+          next {pos, false} if dfid == MISSING || tid == MISSING || cid == MISSING || vcnt == MISSING || ncnt == MISSING
           out << FileColumnStats.new(dfid, tid, cid, vcnt, ncnt, min_v, max_v)
           {ep, true}
         end
@@ -827,8 +897,17 @@ module Arrow
     end
 
     # JSON-checkpointed `ObjectStore`-backed DuckLake metadata store.
-    # Persists all 7 normalized relational tables atomically to `metadata_path`
-    # on every committed transaction and reloads cleanly across restarts.
+    # Persists all 7 normalized relational tables atomically on every committed
+    # transaction and reloads cleanly across restarts.
+    #
+    # Each commit creates the next numbered metadata file next to `metadata_path`
+    # with `ObjectStore#put_if_absent`, so independent catalogs and processes never
+    # overwrite each other: whoever loses the race reloads and runs its transaction
+    # again. Most files only hold what changed since an earlier version, see
+    # `MetadataChain`. `metadata_path` itself only points at a recent version (or
+    # holds the whole state of a catalog that was never committed to in this layout).
+    # Versions that no recent version needs are reduced to small markers, which must
+    # be kept.
     #
     # ```
     # store = ObjectStore::MemoryObjectStore.new
@@ -843,15 +922,26 @@ module Arrow
       # Object-store path of the JSON metadata file.
       getter metadata_path : String
 
+      # Raised when another writer created the next metadata version first.
+      private class VersionConflictError < ConflictError
+      end
+
+      # Attempts per transaction before a `ConflictError` reaches the caller.
+      private MAX_ATTEMPTS = 100
+      # Number of recent versions kept in full for readers that are still loading them.
+      private KEPT_VERSIONS = 5
+      private SUPERSEDED    = %({"superseded":true})
+
       @mutex = Sync::RWLock.new
       @state : MetadataState
+      @chain : MetadataChain
 
       # Opens or initializes a JSON metadata checkpoint at `metadata_path` in `store`.
       def initialize(
         @store : ::ObjectStore,
         @metadata_path : String = "ducklake_metadata.json",
       )
-        @state = load_or_init(@store, @metadata_path)
+        @state, @chain = load_or_init(nil, nil)
       end
 
       # Returns the internal `Sync::RWLock` synchronizing reads and writes.
@@ -864,28 +954,155 @@ module Arrow
         @state
       end
 
-      # Serializes `state` to JSON, writes it to `#metadata_path`, and updates the in-memory copy.
-      def commit_state_unlocked(state : MetadataState) : Nil
-        json = String.build(4096) { |io| state.to_json(io) }
-        @store.put(@metadata_path, json.to_slice)
-        @state = state
+      # Runs the block on a copy of the latest state and commits it, repeating the
+      # block on the newer state whenever another writer committed first.
+      def transact(&)
+        read_lock_mutex.write do
+          attempt = 0
+          loop do
+            working = current_state_unlocked.deep_copy
+            result = yield working
+            begin
+              commit_state_unlocked(working)
+              break result
+            rescue ex : VersionConflictError
+              attempt += 1
+              raise ex if attempt >= MAX_ATTEMPTS
+              sleep Random.rand(Math.min(attempt, 20) + 1).milliseconds if attempt > 1
+              @state, @chain = load_or_init(@chain, @state)
+            end
+          end
+        end
       end
 
-      # Reloads the metadata state from `#metadata_path` in `#store` under a write lock.
+      # Persists `state` as the next metadata version and updates the in-memory copy.
+      # Raises `ConflictError` if another writer already committed that version.
+      def commit_state_unlocked(state : MetadataState) : Nil
+        version = @chain.entries.last.version + 1
+        chain, content = @chain.commit(version, @state, state)
+        json = String.build(4096) { |io| content.to_json(io) }.to_slice
+        path = version_path(version)
+        unless created?(path, json)
+          raise VersionConflictError.new("DuckLake metadata version #{version} was committed concurrently")
+        end
+        @state = state
+        @chain = chain
+        publish(version)
+      end
+
+      # Writes a new metadata file. Returns `false` if there is one of another writer.
+      private def created?(path : String, json : Bytes) : Bool
+        failure = nil
+        begin
+          return true if @store.put_if_absent(path, json)
+        rescue ex : ::ObjectStore::Error | IO::Error
+          failure = ex
+        end
+        # A store may report failure for a write that did succeed, e.g. after a retry.
+        begin
+          found = @store.get_if_exists(path)
+        rescue ex : ::ObjectStore::Error | IO::Error
+          raise CommitUnknownError.new("The object store failed during a DuckLake commit, so the change may or may not exist: #{ex.message}", cause: ex)
+        end
+        return true if found == json
+        raise StorageError.new("DuckLake cannot write metadata file #{path.inspect}: #{failure.message}", cause: failure) if failure && found.nil?
+        false
+      end
+
+      # Reloads the latest metadata state from `#store` under a write lock.
       def reload : Nil
         @mutex.write do
-          @state = load_or_init(@store, @metadata_path)
+          @state, @chain = load_or_init(@chain, @state)
         end
       end
 
-      private def load_or_init(store : ::ObjectStore, path : String) : MetadataState
-        if raw = store.get_if_exists(path)
-          MetadataState.from_json_bytes(raw)
+      # :nodoc:
+      #
+      # Returns the partly written metadata files that killed writers left behind.
+      def temporary_files : Array(String)
+        directory, _, name = @metadata_path.rpartition('/')
+        names = /\A#{Regex.escape(name.rchop(".json"))}(\.v\d+)?(\.json)?\z/
+        # absolute paths in the root directory
+        directory = "/" if directory.empty? && @metadata_path.starts_with?('/')
+        Leftovers.temporary_files(@store, directory, names, deep: false)
+      end
+
+      # The commit is durable already; these only speed up and shrink later loads.
+      private def publish(version : Int64) : Nil
+        @store.put(@metadata_path, %({"metadata_version":#{version}}).to_slice)
+        MetadataChain.superseded_by(version - KEPT_VERSIONS).each do |old|
+          @store.put(version_path(old), SUPERSEDED.to_slice)
+        end
+      rescue ::ObjectStore::Error | IO::Error
+      end
+
+      private def version_path(version : Int64) : String
+        "#{@metadata_path.rchop(".json")}.v#{version.to_s.rjust(20, '0')}.json"
+      end
+
+      # Returns the latest version. `known` is the version that was loaded before, with `state`.
+      private def load_or_init(known : MetadataChain?, state : MetadataState?) : {MetadataState, MetadataChain}
+        DuckLake.storing("load the metadata at #{@metadata_path.inspect}") { find_or_init(known, state) }
+      end
+
+      private def find_or_init(known : MetadataChain?, state : MetadataState?) : {MetadataState, MetadataChain}
+        base = @store.get_if_exists(@metadata_path)
+        version = Math.max(base.try { |raw| pointer_version(raw) } || 0_i64, known.try(&.entries.last.version) || 0_i64)
+        loop do
+          while @store.exists?(version_path(version + 1))
+            version += 1
+          end
+          break if version == 0
+          return {state, known} if state && known && known.entries.last.version == version
+          chain = load_chain(version, known)
+          if chain
+            state = chain.state
+            state.validate!
+            return {state, chain}
+          end
+          # Superseded meanwhile, so there is a newer one.
+          unless @store.exists?(version_path(version + 1))
+            raise DuckLakeError.new("DuckLake metadata version #{version + 1} is missing")
+          end
+        end
+        if base
+          initial = MetadataState.from_json_bytes(base)
         else
           initial = MetadataState.new
-          store.put(path, initial.to_json.to_slice)
-          initial
+          return find_or_init(known, nil) unless @store.put_if_absent(@metadata_path, initial.to_json.to_slice)
         end
+        {initial, MetadataChain.new([MetadataChain::Entry.new(0_i64, initial)])}
+      end
+
+      # Reads the files that make up `version`, except those that `known` has. Returns `nil` if
+      # one of them was superseded.
+      private def load_chain(version : Int64, known : MetadataChain?) : MetadataChain?
+        entries = [] of MetadataChain::Entry
+        loop do
+          if prefix = known.try(&.prefix(version))
+            return MetadataChain.new(prefix + entries.reverse!)
+          end
+          raw = @store.get_if_exists(version_path(version)) || raise DuckLakeError.new("DuckLake metadata version #{version} is missing")
+          return if raw == SUPERSEDED.to_slice
+          unless MetadataDelta.json?(raw)
+            entries << MetadataChain::Entry.new(version, MetadataState.from_json_bytes(raw))
+            return MetadataChain.new(entries.reverse!)
+          end
+          delta = MetadataDelta.parse(raw)
+          entries << MetadataChain::Entry.new(version, delta)
+          unless 0 < delta.base < version
+            raise DuckLakeError.new("Invalid DuckLake metadata: version #{version} starts from version #{delta.base}")
+          end
+          version = delta.base
+        end
+      end
+
+      private def pointer_version(raw : Bytes) : Int64?
+        return if raw.size > 64
+        parsed = JSON.parse(String.new(raw)).as_h?
+        parsed.try(&.["metadata_version"]?).try(&.as_i64?).try { |version| version if version < Int64::MAX }
+      rescue JSON::ParseException
+        nil
       end
     end
 

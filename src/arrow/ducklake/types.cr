@@ -37,6 +37,7 @@ module Arrow
         when .utf8_view?   then "VARCHAR"
         when .binary_view? then "BLOB"
         when .date32?      then "DATE"
+        when .decimal128?  then "DECIMAL(#{dt.decimal_precision},#{dt.decimal_scale})"
         when .timestamp?
           tu = case dt.time_unit || Arrow::TimeUnit::Nanosecond
                when .second?      then "S"
@@ -84,6 +85,10 @@ module Arrow
         when "TIMESTAMPTZ_US"                then Arrow::DataType.timestamp(Arrow::TimeUnit::Microsecond, "UTC")
         when "TIMESTAMPTZ_MS"                then Arrow::DataType.timestamp(Arrow::TimeUnit::Millisecond, "UTC")
         when "TIMESTAMPTZ_S"                 then Arrow::DataType.timestamp(Arrow::TimeUnit::Second, "UTC")
+        when /\ADECIMAL\((\d{1,2}),\s*(\d{1,2})\)\z/
+          precision, scale = $1.to_i, $2.to_i
+          raise Arrow::UnsupportedError.new("Unsupported DuckLake column type: #{type_str.inspect}") unless scale <= precision && 1 <= precision <= 38
+          Arrow::DataType.decimal128(precision, scale)
         else
           raise Arrow::UnsupportedError.new("Unsupported DuckLake column type: #{type_str.inspect}")
         end

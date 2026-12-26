@@ -1,15 +1,13 @@
 name: arrow-ducklake
-version: 1.0.0
+version: 1.0.1
 authors:
   - Stephen Belanger
 
 description: |
-  Pure-Crystal Arrow-native DuckLake lakehouse table format and catalog engine
-  (7 normalized relational metadata tables, pluggable Memory & ObjectStore
-  transactional metadata stores, Parquet data & positional delete files,
-  column-ID-preserving schema evolution, snapshot time-travel, file-level
-  min/max statistics pruning, and Arrow::BatchStream scanning) under
-  `Arrow::DuckLake`.
+  DuckLake lakehouse tables for Arrow under `Arrow::DuckLake`. Shares lakes
+  with DuckDB through catalogs in SQLite or PostgreSQL, or keeps the catalog
+  as JSON in an object store: appends, deletes, updates, merges, schema
+  evolution, partitioning, time travel, change feeds and compaction.
 
 dependencies:
   arrow-array:
@@ -30,9 +28,21 @@ dependencies:
   arrow-dataset:
     github: arrow-cr/arrow-dataset
     version: ~> 1.0.0
+  arrow-variant:
+    github: arrow-cr/arrow-variant
+    version: ~> 1.0.0
   object-store:
     github: object-store-cr/object-store
     version: ~> 1.0.0
+
+# Users of arrow-ducklake/sqlite or arrow-ducklake/postgres add the driver themselves.
+development_dependencies:
+  sqlite3:
+    github: crystal-lang/crystal-sqlite3
+    version: ~> 0.24.0
+  pg:
+    github: will/crystal-pg
+    version: ~> 0.32.0
 
 homepage: https://github.com/arrow-cr/arrow-ducklake
 repository: https://github.com/arrow-cr/arrow-ducklake
