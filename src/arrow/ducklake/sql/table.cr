@@ -156,10 +156,16 @@ module Arrow
             files = load_files(conn, state)
             live = files.files.map(&.data_file_id).to_set
             stats_by_key = {} of {Int64, Int64} => Row
-            conn.query("SELECT data_file_id, column_id, null_count, min_value, max_value FROM ducklake_file_column_stats WHERE table_id = ?", [@table_id] of Value).each do |row|
+            conn.query("SELECT data_file_id, column_id, null_count, min_value, max_value, value_count FROM ducklake_file_column_stats WHERE table_id = ?", [@table_id] of Value).each do |row|
               fid = SQL.int(row[0])
               stats_by_key[{fid, SQL.int(row[1])}] = row if live.includes?(fid)
             end
+            earliest_begin = {} of Int64 => Int64
+            state.history.each do |col|
+              prev = earliest_begin[col.column_id]?
+              earliest_begin[col.column_id] = prev ? Math.min(prev, col.begin_snapshot) : col.begin_snapshot
+            end
+            min_snapshot = conn.query_one?("SELECT MIN(snapshot_id) FROM ducklake_snapshot").try { |r| SQL.int?(r[0]) }
             columns = state.columns.select(&.supported?)
             inlined = files.inlined.flat_map { |rows| inlined_stats(rows, columns) }.group_by(&.column_id)
             result = {} of String => ColumnStatistics
@@ -168,22 +174,28 @@ module Arrow
               low : String? = nil
               high : String? = nil
               bounds_unknown = false
+              first_begin = earliest_begin[column.column_id]? || column.begin_snapshot
               files.files.each do |file|
                 if row = stats_by_key[{file.data_file_id, column.column_id}]?
                   nc = SQL.size?(row[2])
+                  vc = SQL.size?(row[5])
                   nulls = nc ? nulls.try(&.+(nc)) : nil
                   mn, mx = SQL.str?(row[3]), SQL.str?(row[4])
                   unless bounds_unknown
                     if mn && mx
                       low, high = wider(low, high, mn, mx, column)
-                    elsif file.record_count > 0 && (nc.nil? || nc < file.record_count)
-                      bounds_unknown = true
-                      low = nil
-                      high = nil
+                    else
+                      has_values = vc ? vc > 0 : (file.record_count > 0 && (nc.nil? || nc < file.record_count))
+                      if has_values
+                        bounds_unknown = true
+                        low = nil
+                        high = nil
+                      end
                     end
                   end
                 elsif file.record_count > 0
-                  if column.begin_snapshot > file.begin_snapshot && column.parent_column.nil?
+                  added_after = first_begin > file.begin_snapshot && (min_snapshot.nil? || file.begin_snapshot >= min_snapshot)
+                  if added_after && column.parent_column.nil?
                     if default = column.initial_default
                       low, high = wider(low, high, default, default, column) unless bounds_unknown
                     else

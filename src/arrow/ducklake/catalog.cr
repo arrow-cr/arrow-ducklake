@@ -103,6 +103,7 @@ module Arrow
       def statistics : TableStatistics
         snap_id = effective_snapshot_id
         files, cols, stats_map = @catalog.snapshot_scan_state(@table_id, snap_id)
+        earliest_begin = @catalog.earliest_column_snapshots(@table_id)
         total_rows = files.sum(&.record_count)
         total_bytes = files.sum(&.file_size_bytes)
         col_stats = {} of String => ColumnStatistics
@@ -111,6 +112,7 @@ module Arrow
           min_v : String? = nil
           max_v : String? = nil
           bounds_unknown = false
+          first_begin = earliest_begin[c.column_id]? || c.begin_snapshot
           files.each do |f|
             if st = stats_map[{f.data_file_id, c.column_id}]?
               nulls = nulls.try(&.+(st.null_count))
@@ -125,7 +127,7 @@ module Arrow
                 end
               end
             elsif f.record_count > 0
-              if c.begin_snapshot > f.begin_snapshot
+              if first_begin > f.begin_snapshot
                 if default = c.initial_default
                   unless bounds_unknown
                     min_v = merge_bound(min_v, default, c.column_type, want_min: true)
@@ -1439,6 +1441,19 @@ module Arrow
             end
           end
           {files, cols, stats_map}
+        end
+      end
+
+      # :nodoc:
+      protected def earliest_column_snapshots(table_id : Int64) : Hash(Int64, Int64)
+        @metadata_store.read_state do |state|
+          earliest = {} of Int64 => Int64
+          state.columns.each do |c|
+            next unless c.table_id == table_id
+            prev = earliest[c.column_id]?
+            earliest[c.column_id] = prev ? Math.min(prev, c.begin_snapshot) : c.begin_snapshot
+          end
+          earliest
         end
       end
 

@@ -466,6 +466,25 @@ module Arrow::DuckLake
       end
     end
 
+    it "keeps statistics unknown when stats were skipped, even after column rename or default change" do
+      with_lake do |lake, pool, _|
+        table = lake.create_table("main", "t", schema(id: DT.int64, val: DT.int64))
+        lake.set_option("skip_stats_columns", "val", schema: "main", table: "t")
+        append(table, pool, [1_i64, 2_i64, 3_i64], [100_i64, 500_i64, 900_i64])
+        # Before rename: stats for `val` are unknown (nil)
+        s0 = table.statistics.column_statistics["val"]
+        {s0.null_count, s0.min_value, s0.max_value}.should eq({nil, nil, nil})
+        # After rename: must still be unknown, not falsely treated as newly added nulls
+        lake.rename_column("main", "t", "val", "val2")
+        s1 = table.statistics.column_statistics["val2"]
+        {s1.null_count, s1.min_value, s1.max_value}.should eq({nil, nil, nil})
+        # After setting default: must still be unknown, not falsely reported as 42..42
+        lake.set_column_default("main", "t", "val2", 42_i64)
+        s2 = table.statistics.column_statistics["val2"]
+        {s2.null_count, s2.min_value, s2.max_value}.should eq({nil, nil, nil})
+      end
+    end
+
     it "redoes changes that lose a race and never loses one" do
       with_lake(inline: 3) do |lake, pool, dir|
         table = lake.create_table("main", "t", schema(id: DT.int64, v: DT.int64))
